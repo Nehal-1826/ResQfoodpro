@@ -1,24 +1,73 @@
+import 'dotenv/config';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createPostgresAdapter } from './postgres.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const DB_PATH = process.env.RESQFOOD_DB_PATH || path.join(DATA_DIR, 'resqfood.sqlite');
 
-export function createDatabase(dbPath = DB_PATH) {
+export async function createDatabase(options = {}) {
+  const forceSqlitePath = typeof options === 'string' ? options : options.sqlitePath;
+  const connStr = forceSqlitePath ? null : process.env.DATABASE_URL;
+
+  if (connStr) {
+    const pgDb = await createPostgresAdapter(connStr);
+    console.log('ResQFood connected to PostgreSQL database');
+    return pgDb;
+  }
+
+  const dbPath = forceSqlitePath || DB_PATH;
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-  initSchema(db);
-  return db;
+  const sqlite = new DatabaseSync(dbPath);
+  sqlite.exec('PRAGMA journal_mode = WAL;');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
+  initSqliteSchema(sqlite);
+
+  if (dbPath !== ':memory:') {
+    console.log(`DATABASE_URL not set; using local SQLite fallback at ${dbPath}`);
+  }
+
+  const runner = {
+    dialect: 'sqlite',
+    async queryOne(sql, params = []) {
+      return sqlite.prepare(sql).get(...params);
+    },
+    async queryAll(sql, params = []) {
+      return sqlite.prepare(sql).all(...params);
+    },
+    async execute(sql, params = []) {
+      const res = sqlite.prepare(sql).run(...params);
+      return { changes: res.changes };
+    },
+    async withTx(fn) {
+      sqlite.exec('BEGIN IMMEDIATE;');
+      try {
+        const result = await fn(runner);
+        sqlite.exec('COMMIT;');
+        return result;
+      } catch (err) {
+        try {
+          sqlite.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
+    async close() {
+      sqlite.close();
+    }
+  };
+
+  return runner;
 }
 
-export function initSchema(db) {
+export function initSqliteSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -269,7 +318,6 @@ export function initSchema(db) {
     );
   `);
 
-  // Safe migrations for existing SQLite databases
   const orgCols = db.prepare('PRAGMA table_info(organisations)').all().map((c) => c.name);
   if (!orgCols.includes('donor_type')) {
     db.exec("ALTER TABLE organisations ADD COLUMN donor_type TEXT DEFAULT 'restaurant'");
@@ -286,10 +334,10 @@ export function initSchema(db) {
   }
 }
 
-let defaultDb = null;
-export function getDb() {
-  if (!defaultDb) {
-    defaultDb = createDatabase();
+let defaultDbPromise = null;
+export async function getDb() {
+  if (!defaultDbPromise) {
+    defaultDbPromise = createDatabase();
   }
-  return defaultDb;
+  return defaultDbPromise;
 }

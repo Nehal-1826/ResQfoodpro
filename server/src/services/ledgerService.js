@@ -10,20 +10,8 @@ export class DomainError extends Error {
   }
 }
 
-export function withTx(db, fn) {
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const result = fn();
-    db.exec('COMMIT;');
-    return result;
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
-  }
+export async function withTx(db, fn) {
+  return db.withTx(fn);
 }
 
 function nowIso(now = new Date()) {
@@ -51,7 +39,7 @@ function computeBatchStatus(batch) {
   return 'ACTIVE';
 }
 
-function insertLedgerEntry(db, {
+async function insertLedgerEntry(tx, {
   batchId,
   reservationId = null,
   donorOrgId,
@@ -65,28 +53,28 @@ function insertLedgerEntry(db, {
   deliveryTaskId = null,
   createdAt
 }) {
-  db.prepare(`
+  await tx.execute(`
     INSERT INTO reservation_ledger (
       batch_id, reservation_id, donor_org_id, ngo_org_id, event_type, qty,
       available_after, reserved_after, in_transit_after, received_after, lost_rejected_after, closed_after,
       actor_user_id, actor_role, reason, delivery_task_id, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  `, [
     batchId, reservationId, donorOrgId, ngoOrgId, eventType, qty,
     batchAfter.available_qty, batchAfter.reserved_qty, batchAfter.in_transit_qty,
     batchAfter.received_qty, batchAfter.lost_rejected_qty, batchAfter.closed_qty,
     actorUserId, actorRole, reason, deliveryTaskId, createdAt
-  );
+  ]);
 }
 
-function notify(db, { userId = null, role = null, title, message, type = 'info', relatedId = null, createdAt }) {
-  db.prepare(`
+async function notify(tx, { userId = null, role = null, title, message, type = 'info', relatedId = null, createdAt }) {
+  await tx.execute(`
     INSERT INTO notifications (id, user_id, role, title, message, type, related_id, is_read, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(crypto.randomUUID(), userId, role, title, message, type, relatedId, createdAt);
+  `, [crypto.randomUUID(), userId, role, title, message, type, relatedId, createdAt]);
 }
 
-export function createListingAndBatch(db, {
+export async function createListingAndBatch(db, {
   donorOrgId,
   actorUserId,
   actorRole = 'donor',
@@ -139,33 +127,33 @@ export function createListingAndBatch(db, {
     throw new DomainError('Pickup window cannot extend past 8:00 PM (no deliveries allowed after 8:00 PM)', 400, 'DELIVERY_AFTER_8PM');
   }
 
-  return withTx(db, () => {
+  return withTx(db, async (tx) => {
     const listingId = crypto.randomUUID();
     const batchId = crypto.randomUUID();
     const batchCode = `RQ-${new Date(ts).toISOString().slice(2, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO food_listings (
         id, donor_org_id, created_by, food_name, category, unit, is_free, original_price, discounted_price,
         description, allergens, storage_notes, transport_notes, prepared_at, consume_by,
         pickup_start, pickup_end, city, lat, lng, address, status, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-    `).run(
+    `, [
       listingId, donorOrgId, actorUserId, foodName, category, unit, freeFlag, origP, discP,
       description, allergens, storageNotes, transportNotes, preparedAt || ts, consumeDate.toISOString(),
       pickupStart || ts, pickupEndDate.toISOString(), city, lat, lng, address, ts
-    );
+    ]);
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO food_batches (
         id, listing_id, batch_code, listed_qty, available_qty, reserved_qty,
         in_transit_qty, received_qty, lost_rejected_qty, closed_qty, status, consume_by, created_at
       ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 'ACTIVE', ?, ?)
-    `).run(batchId, listingId, batchCode, quantity, quantity, consumeDate.toISOString(), ts);
+    `, [batchId, listingId, batchCode, quantity, quantity, consumeDate.toISOString(), ts]);
 
-    const batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+    const batch = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
 
-    insertLedgerEntry(db, {
+    await insertLedgerEntry(tx, {
       batchId,
       donorOrgId,
       eventType: 'LISTING_CREATED',
@@ -177,11 +165,10 @@ export function createListingAndBatch(db, {
       createdAt: ts
     });
 
-    const donorOrg = db.prepare('SELECT name FROM organisations WHERE id = ?').get(donorOrgId);
+    const donorOrg = await tx.queryOne('SELECT name FROM organisations WHERE id = ?', [donorOrgId]);
     const clientOrigin = process.env.RESQFOOD_CLIENT_URL || 'http://localhost:5173';
     const scanUrl = `${clientOrigin}/?qrBatch=${batchId}`;
 
-    // Generate Batch QR code (FR-Q1) with full food details & image-backed scan URL
     const qrPayload = JSON.stringify({
       type: 'RESQFOOD_BATCH',
       batchId,
@@ -198,24 +185,24 @@ export function createListingAndBatch(db, {
       preparedAt: preparedAt || ts,
       consumeBy: consumeDate.toISOString(),
       pickupStart: pickupStart || ts,
-      pickupEnd: pickupEnd || consumeDate.toISOString(),
+      pickupEnd: pickupEndDate.toISOString(),
       donorName: donorOrg?.name || 'Verified Donor',
       address,
       city,
       scanUrl
     });
-    db.prepare(`
+
+    await tx.execute(`
       INSERT INTO qr_codes (id, code_type, batch_id, allocation_id, qr_payload, created_at)
       VALUES (?, 'BATCH', ?, NULL, ?, ?)
-    `).run(crypto.randomUUID(), batchId, qrPayload, ts);
+    `, [crypto.randomUUID(), batchId, qrPayload, ts]);
 
-    // Food evidence (Section 8.4)
     const evList = Array.isArray(evidence) ? evidence : [];
     for (const ev of evList) {
-      db.prepare(`
+      await tx.execute(`
         INSERT INTO food_evidence (id, listing_id, batch_id, evidence_type, label, url_or_data, source_classification, created_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      `, [
         crypto.randomUUID(),
         listingId,
         batchId,
@@ -225,14 +212,14 @@ export function createListingAndBatch(db, {
         ev.sourceClassification || 'donor-declared',
         actorUserId,
         ts
-      );
+      ]);
     }
 
     return { listingId, batchId, batchCode, batch };
   });
 }
 
-export function submitDonationRequest(db, {
+export async function submitDonationRequest(db, {
   batchId,
   ngoOrgId,
   actorUserId,
@@ -248,15 +235,15 @@ export function submitDonationRequest(db, {
   const key = requestKey || crypto.randomUUID();
   const ts = nowIso(now);
 
-  return withTx(db, () => {
-    const existing = db.prepare('SELECT * FROM donation_requests WHERE request_key = ?').get(key);
+  return withTx(db, async (tx) => {
+    const existing = await tx.queryOne('SELECT * FROM donation_requests WHERE request_key = ?', [key]);
     if (existing) {
       return { request: existing, deduplicated: true };
     }
 
-    const batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+    const batch = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
     if (!batch) throw new DomainError('Food batch not found', 404);
-    const listing = db.prepare('SELECT * FROM food_listings WHERE id = ?').get(batch.listing_id);
+    const listing = await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [batch.listing_id]);
     if (!listing) throw new DomainError('Food listing not found', 404);
 
     if (new Date(batch.consume_by) <= now) {
@@ -269,23 +256,24 @@ export function submitDonationRequest(db, {
       throw new DomainError(`Requested ${qty}, but only ${batch.available_qty} available`, 409, 'EXCEEDS_AVAILABLE');
     }
 
-    const ngo = db.prepare('SELECT * FROM organisations WHERE id = ? AND org_type = ?').get(ngoOrgId, 'ngo');
+    const ngo = await tx.queryOne('SELECT * FROM organisations WHERE id = ? AND org_type = ?', [ngoOrgId, 'ngo']);
     if (!ngo) throw new DomainError('NGO organisation not found', 404);
 
-    const availVols = db.prepare("SELECT COUNT(*) AS cnt FROM volunteers WHERE availability = 'available'").get().cnt;
+    const availRow = await tx.queryOne("SELECT COUNT(*) AS cnt FROM volunteers WHERE availability = 'available'");
+    const availVols = Number(availRow?.cnt || 0);
     const match = scoreNgoMatch({ listing, batch, ngo, requestedQty: qty, availableVolunteersCount: availVols, now });
 
     const reqId = crypto.randomUUID();
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO donation_requests (
         id, batch_id, listing_id, ngo_org_id, requested_by, requested_qty,
         request_key, notes, match_score, status, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
-    `).run(reqId, batchId, listing.id, ngoOrgId, actorUserId, qty, key, notes, match.score || 0, ts, ts);
+    `, [reqId, batchId, listing.id, ngoOrgId, actorUserId, qty, key, notes, match.score || 0, ts, ts]);
 
-    const donorOrg = db.prepare('SELECT user_id FROM organisations WHERE id = ?').get(listing.donor_org_id);
+    const donorOrg = await tx.queryOne('SELECT user_id FROM organisations WHERE id = ?', [listing.donor_org_id]);
     if (donorOrg) {
-      notify(db, {
+      await notify(tx, {
         userId: donorOrg.user_id,
         role: 'donor',
         title: 'New NGO Donation Request',
@@ -296,12 +284,12 @@ export function submitDonationRequest(db, {
       });
     }
 
-    const request = db.prepare('SELECT * FROM donation_requests WHERE id = ?').get(reqId);
+    const request = await tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [reqId]);
     return { request, deduplicated: false };
   });
 }
 
-export function approveRequestAndReserve(db, {
+export async function approveRequestAndReserve(db, {
   requestId,
   approvedQty = null,
   actorUserId,
@@ -310,8 +298,8 @@ export function approveRequestAndReserve(db, {
 }) {
   const ts = nowIso(now);
 
-  return withTx(db, () => {
-    const req = db.prepare('SELECT * FROM donation_requests WHERE id = ?').get(requestId);
+  return withTx(db, async (tx) => {
+    const req = await tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [requestId]);
     if (!req) throw new DomainError('Donation request not found', 404);
     if (req.status !== 'PENDING') {
       throw new DomainError(`Request is already ${req.status}`, 409, 'INVALID_REQUEST_STATE');
@@ -322,12 +310,11 @@ export function approveRequestAndReserve(db, {
       throw new DomainError('Approved quantity must be between 1 and requested quantity');
     }
 
-    const batchBefore = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(req.batch_id);
+    const batchBefore = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [req.batch_id]);
     if (!batchBefore) throw new DomainError('Batch not found', 404);
-    const listing = db.prepare('SELECT * FROM food_listings WHERE id = ?').get(batchBefore.listing_id);
+    const listing = await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [batchBefore.listing_id]);
 
-    // Atomic conditional UPDATE (Section 9.4)
-    const upd = db.prepare(`
+    const upd = await tx.execute(`
       UPDATE food_batches
       SET available_qty = available_qty - ?,
           reserved_qty = reserved_qty + ?
@@ -335,10 +322,10 @@ export function approveRequestAndReserve(db, {
         AND available_qty >= ?
         AND status IN ('ACTIVE', 'PARTIALLY_ALLOCATED')
         AND consume_by > ?
-    `).run(qty, qty, req.batch_id, qty, ts);
+    `, [qty, qty, req.batch_id, qty, ts]);
 
     if (upd.changes !== 1) {
-      const latest = db.prepare('SELECT available_qty, status, consume_by FROM food_batches WHERE id = ?').get(req.batch_id);
+      const latest = await tx.queryOne('SELECT available_qty, status, consume_by FROM food_batches WHERE id = ?', [req.batch_id]);
       if (latest && new Date(latest.consume_by) <= now) {
         throw new DomainError('Consume-by deadline has passed', 409, 'PAST_DEADLINE');
       }
@@ -349,34 +336,33 @@ export function approveRequestAndReserve(db, {
       );
     }
 
-    const batchAfter = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(req.batch_id);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [req.batch_id]);
     const newStatus = computeBatchStatus(batchAfter);
-    db.prepare('UPDATE food_batches SET status = ? WHERE id = ?').run(newStatus, req.batch_id);
+    await tx.execute('UPDATE food_batches SET status = ? WHERE id = ?', [newStatus, req.batch_id]);
     batchAfter.status = newStatus;
 
-    db.prepare("UPDATE donation_requests SET status = 'APPROVED', updated_at = ? WHERE id = ?").run(ts, req.id);
+    await tx.execute("UPDATE donation_requests SET status = 'APPROVED', updated_at = ? WHERE id = ?", [ts, req.id]);
 
     const leaseExpiresAt = computeBackupPreservingLease({ now, consumeBy: batchBefore.consume_by });
     const reservationId = crypto.randomUUID();
     const allocationId = crypto.randomUUID();
     const deliveryTaskId = crypto.randomUUID();
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO reservations (id, request_id, batch_id, ngo_org_id, donor_org_id, approved_qty, status, lease_expires_at, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)
-    `).run(reservationId, req.id, req.batch_id, req.ngo_org_id, listing.donor_org_id, qty, leaseExpiresAt, ts, ts);
+    `, [reservationId, req.id, req.batch_id, req.ngo_org_id, listing.donor_org_id, qty, leaseExpiresAt, ts, ts]);
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO food_allocations (id, reservation_id, batch_id, ngo_org_id, allocated_qty, received_qty, shortfall_qty, status, created_at)
       VALUES (?, ?, ?, ?, ?, 0, 0, 'ALLOCATED', ?)
-    `).run(allocationId, reservationId, req.batch_id, req.ngo_org_id, qty, ts);
+    `, [allocationId, reservationId, req.batch_id, req.ngo_org_id, qty, ts]);
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO delivery_tasks (id, allocation_id, reservation_id, batch_id, donor_org_id, ngo_org_id, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 'UNASSIGNED', ?)
-    `).run(deliveryTaskId, allocationId, reservationId, req.batch_id, listing.donor_org_id, req.ngo_org_id, ts);
+    `, [deliveryTaskId, allocationId, reservationId, req.batch_id, listing.donor_org_id, req.ngo_org_id, ts]);
 
-    // Child QR Code for this allocation (FR-Q1) with full food details
     const clientOrigin = process.env.RESQFOOD_CLIENT_URL || 'http://localhost:5173';
     const allocQrPayload = JSON.stringify({
       type: 'RESQFOOD_ALLOCATION',
@@ -396,12 +382,12 @@ export function approveRequestAndReserve(db, {
       address: listing.address,
       scanUrl: `${clientOrigin}/?qrBatch=${req.batch_id}&allocationId=${allocationId}`
     });
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO qr_codes (id, code_type, batch_id, allocation_id, qr_payload, created_at)
       VALUES (?, 'ALLOCATION', ?, ?, ?, ?)
-    `).run(crypto.randomUUID(), req.batch_id, allocationId, allocQrPayload, ts);
+    `, [crypto.randomUUID(), req.batch_id, allocationId, allocQrPayload, ts]);
 
-    insertLedgerEntry(db, {
+    await insertLedgerEntry(tx, {
       batchId: req.batch_id,
       reservationId,
       donorOrgId: listing.donor_org_id,
@@ -416,9 +402,9 @@ export function approveRequestAndReserve(db, {
       createdAt: ts
     });
 
-    const ngoOrg = db.prepare('SELECT user_id, name FROM organisations WHERE id = ?').get(req.ngo_org_id);
+    const ngoOrg = await tx.queryOne('SELECT user_id, name FROM organisations WHERE id = ?', [req.ngo_org_id]);
     if (ngoOrg) {
-      notify(db, {
+      await notify(tx, {
         userId: ngoOrg.user_id,
         role: 'ngo',
         title: 'Reservation Approved',
@@ -430,58 +416,55 @@ export function approveRequestAndReserve(db, {
     }
 
     return {
-      reservation: db.prepare('SELECT * FROM reservations WHERE id = ?').get(reservationId),
-      allocation: db.prepare('SELECT * FROM food_allocations WHERE id = ?').get(allocationId),
-      deliveryTask: db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId),
+      reservation: await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [reservationId]),
+      allocation: await tx.queryOne('SELECT * FROM food_allocations WHERE id = ?', [allocationId]),
+      deliveryTask: await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]),
       batch: batchAfter
     };
   });
 }
 
-export function rejectOrWithdrawRequest(db, { requestId, action, actorUserId, actorRole, now = new Date() }) {
+export async function rejectOrWithdrawRequest(db, { requestId, action, now = new Date() }) {
   const ts = nowIso(now);
   const targetStatus = action === 'withdraw' ? 'WITHDRAWN' : 'REJECTED';
-  return withTx(db, () => {
-    const req = db.prepare('SELECT * FROM donation_requests WHERE id = ?').get(requestId);
+  return withTx(db, async (tx) => {
+    const req = await tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [requestId]);
     if (!req) throw new DomainError('Request not found', 404);
     if (req.status !== 'PENDING') {
       throw new DomainError(`Cannot ${action} a request that is ${req.status}`, 409);
     }
-    db.prepare('UPDATE donation_requests SET status = ?, updated_at = ? WHERE id = ?').run(targetStatus, ts, requestId);
-    return db.prepare('SELECT * FROM donation_requests WHERE id = ?').get(requestId);
+    await tx.execute('UPDATE donation_requests SET status = ?, updated_at = ? WHERE id = ?', [targetStatus, ts, requestId]);
+    return tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [requestId]);
   });
 }
 
-export function assignVolunteer(db, {
+export async function assignVolunteer(db, {
   deliveryTaskId,
   volunteerId,
-  actorUserId,
-  actorRole,
   now = new Date()
 }) {
   assertBefore8PmDeliveryCutoff(now);
   const ts = nowIso(now);
-  return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId);
+  return withTx(db, async (tx) => {
+    const task = await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]);
     if (!task) throw new DomainError('Delivery task not found', 404);
     if (['COLLECTED', 'IN_TRANSIT', 'ARRIVED', 'HANDED_OVER', 'CANCELLED'].includes(task.status)) {
       throw new DomainError(`Cannot assign volunteer when task is ${task.status}`, 409);
     }
 
-    const volunteer = db.prepare('SELECT * FROM volunteers WHERE id = ?').get(volunteerId);
+    const volunteer = await tx.queryOne('SELECT * FROM volunteers WHERE id = ?', [volunteerId]);
     if (!volunteer) throw new DomainError('Volunteer not found', 404);
 
-    const reservation = db.prepare('SELECT * FROM reservations WHERE id = ?').get(task.reservation_id);
+    const reservation = await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [task.reservation_id]);
     if (!reservation || !['RESERVED', 'CONFIRMED'].includes(reservation.status)) {
       throw new DomainError('Reservation is not active for assignment', 409);
     }
 
-    // FR-Q5: Check existing custody leases for this allocation
-    const latestLease = db.prepare(`
+    const latestLease = await tx.queryOne(`
       SELECT * FROM custody_leases
       WHERE allocation_id = ?
       ORDER BY version DESC LIMIT 1
-    `).get(task.allocation_id);
+    `, [task.allocation_id]);
 
     let nextVersion = 1;
     if (latestLease) {
@@ -490,8 +473,7 @@ export function assignVolunteer(db, {
       const isRevocationAcked = Boolean(latestLease.revocation_acked_at);
 
       if (latestLease.status === 'ACTIVE' && !isExpired && !isRevocationAcked) {
-        // Mark as revocation pending and block immediate reassignment (TC-18)
-        db.prepare("UPDATE custody_leases SET status = 'REVOCATION_PENDING' WHERE id = ?").run(latestLease.id);
+        await tx.execute("UPDATE custody_leases SET status = 'REVOCATION_PENDING' WHERE id = ?", [latestLease.id]);
         throw new DomainError(
           'Cannot reassign while previous custody code is still active. Wait for lease expiry or volunteer revocation acknowledgment.',
           409,
@@ -507,10 +489,10 @@ export function assignVolunteer(db, {
         );
       }
 
-      db.prepare("UPDATE custody_leases SET status = 'SUPERSEDED' WHERE id = ? AND status IN ('ACTIVE', 'REVOCATION_PENDING')").run(latestLease.id);
+      await tx.execute("UPDATE custody_leases SET status = 'SUPERSEDED' WHERE id = ? AND status IN ('ACTIVE', 'REVOCATION_PENDING')", [latestLease.id]);
     }
 
-    const batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(task.batch_id);
+    const batch = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [task.batch_id]);
     const leaseExpiresAt = computeBackupPreservingLease({ now, consumeBy: batch.consume_by });
 
     const { custodyToken, signature } = signCustodyCode({
@@ -523,30 +505,30 @@ export function assignVolunteer(db, {
     });
 
     const leaseId = crypto.randomUUID();
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO custody_leases (
         id, allocation_id, reservation_id, batch_id, volunteer_id, version, qty,
         lease_expires_at, custody_token, signature, status, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-    `).run(
+    `, [
       leaseId, task.allocation_id, task.reservation_id, task.batch_id, volunteerId,
       nextVersion, reservation.approved_qty, leaseExpiresAt, custodyToken, signature, ts
-    );
+    ]);
 
-    db.prepare(`
+    await tx.execute(`
       UPDATE delivery_tasks
       SET volunteer_id = ?, status = 'ASSIGNED', assigned_at = ?
       WHERE id = ?
-    `).run(volunteerId, ts, deliveryTaskId);
+    `, [volunteerId, ts, deliveryTaskId]);
 
-    db.prepare(`
+    await tx.execute(`
       UPDATE reservations SET status = 'CONFIRMED', lease_expires_at = ?, updated_at = ?
       WHERE id = ?
-    `).run(leaseExpiresAt, ts, task.reservation_id);
+    `, [leaseExpiresAt, ts, task.reservation_id]);
 
-    db.prepare("UPDATE volunteers SET availability = 'on_task' WHERE id = ?").run(volunteerId);
+    await tx.execute("UPDATE volunteers SET availability = 'on_task' WHERE id = ?", [volunteerId]);
 
-    notify(db, {
+    await notify(tx, {
       userId: volunteer.user_id,
       role: 'volunteer',
       title: 'New Delivery Task Assigned',
@@ -557,96 +539,94 @@ export function assignVolunteer(db, {
     });
 
     return {
-      deliveryTask: db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId),
-      custodyLease: db.prepare('SELECT * FROM custody_leases WHERE id = ?').get(leaseId)
+      deliveryTask: await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]),
+      custodyLease: await tx.queryOne('SELECT * FROM custody_leases WHERE id = ?', [leaseId])
     };
   });
 }
 
-export function acknowledgeRevocation(db, { leaseId, volunteerId, now = new Date() }) {
+export async function acknowledgeRevocation(db, { leaseId, volunteerId, now = new Date() }) {
   const ts = nowIso(now);
-  return withTx(db, () => {
-    const lease = db.prepare('SELECT * FROM custody_leases WHERE id = ?').get(leaseId);
+  return withTx(db, async (tx) => {
+    const lease = await tx.queryOne('SELECT * FROM custody_leases WHERE id = ?', [leaseId]);
     if (!lease) throw new DomainError('Custody lease not found', 404);
     if (volunteerId && lease.volunteer_id !== volunteerId) {
       throw new DomainError('Unauthorized volunteer for this lease', 403);
     }
-    db.prepare(`
+    await tx.execute(`
       UPDATE custody_leases
       SET status = 'REVOKED', revocation_acked_at = ?
       WHERE id = ?
-    `).run(ts, leaseId);
-    return db.prepare('SELECT * FROM custody_leases WHERE id = ?').get(leaseId);
+    `, [ts, leaseId]);
+    return tx.queryOne('SELECT * FROM custody_leases WHERE id = ?', [leaseId]);
   });
 }
 
-export function cancelOrExpireReservation(db, {
+export async function cancelOrExpireReservation(db, {
   reservationId,
-  mode = 'CANCELLED', // 'CANCELLED' or 'EXPIRED'
+  mode = 'CANCELLED',
   actorUserId = 'system',
   actorRole = 'system',
   reason = null,
   now = new Date()
 }) {
   const ts = nowIso(now);
-  return withTx(db, () => {
-    const res = db.prepare('SELECT * FROM reservations WHERE id = ?').get(reservationId);
+  return withTx(db, async (tx) => {
+    const res = await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [reservationId]);
     if (!res) throw new DomainError('Reservation not found', 404);
     if (!['RESERVED', 'CONFIRMED'].includes(res.status)) {
       throw new DomainError(`Cannot ${mode.toLowerCase()} reservation in status ${res.status}`, 409, 'INVALID_RESERVATION_STATE');
     }
 
-    // FR-Q5 rule for issued pickup codes: cancellation does not free quantity until code expired or revocation acked
-    const activeLease = db.prepare(`
+    const activeLease = await tx.queryOne(`
       SELECT * FROM custody_leases
       WHERE reservation_id = ? AND status IN ('ACTIVE', 'REVOCATION_PENDING')
       ORDER BY version DESC LIMIT 1
-    `).get(reservationId);
+    `, [reservationId]);
 
     if (activeLease) {
       const leaseExpired = new Date(activeLease.lease_expires_at) <= now;
       const revocationAcked = Boolean(activeLease.revocation_acked_at);
       if (!leaseExpired && !revocationAcked) {
-        db.prepare("UPDATE custody_leases SET status = 'REVOCATION_PENDING' WHERE id = ?").run(activeLease.id);
+        await tx.execute("UPDATE custody_leases SET status = 'REVOCATION_PENDING' WHERE id = ?", [activeLease.id]);
         throw new DomainError(
           'Pickup code is still active; quantity cannot be released until code expires or volunteer acknowledges revocation',
           409,
           'CUSTODY_CODE_ACTIVE'
         );
       }
-      db.prepare("UPDATE custody_leases SET status = ? WHERE id = ?").run(leaseExpired ? 'EXPIRED' : 'REVOKED', activeLease.id);
+      await tx.execute('UPDATE custody_leases SET status = ? WHERE id = ?', [leaseExpired ? 'EXPIRED' : 'REVOKED', activeLease.id]);
     }
 
-    const batchBefore = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(res.batch_id);
+    const batchBefore = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [res.batch_id]);
     const isPastConsumeBy = new Date(batchBefore.consume_by) <= now;
 
-    // If food can no longer be safely offered, move Reserved -> Closed; otherwise Reserved -> Available
     if (isPastConsumeBy) {
-      db.prepare(`
+      await tx.execute(`
         UPDATE food_batches
         SET reserved_qty = reserved_qty - ?,
             closed_qty = closed_qty + ?
         WHERE id = ? AND reserved_qty >= ?
-      `).run(res.approved_qty, res.approved_qty, res.batch_id, res.approved_qty);
+      `, [res.approved_qty, res.approved_qty, res.batch_id, res.approved_qty]);
     } else {
-      db.prepare(`
+      await tx.execute(`
         UPDATE food_batches
         SET reserved_qty = reserved_qty - ?,
             available_qty = available_qty + ?
         WHERE id = ? AND reserved_qty >= ?
-      `).run(res.approved_qty, res.approved_qty, res.batch_id, res.approved_qty);
+      `, [res.approved_qty, res.approved_qty, res.batch_id, res.approved_qty]);
     }
 
-    const batchAfter = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(res.batch_id);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [res.batch_id]);
     const newBatchStatus = computeBatchStatus(batchAfter);
-    db.prepare('UPDATE food_batches SET status = ? WHERE id = ?').run(newBatchStatus, res.batch_id);
+    await tx.execute('UPDATE food_batches SET status = ? WHERE id = ?', [newBatchStatus, res.batch_id]);
     batchAfter.status = newBatchStatus;
 
-    db.prepare('UPDATE reservations SET status = ?, updated_at = ? WHERE id = ?').run(mode, ts, reservationId);
-    db.prepare("UPDATE food_allocations SET status = ? WHERE reservation_id = ?").run(mode, reservationId);
-    db.prepare("UPDATE delivery_tasks SET status = 'CANCELLED' WHERE reservation_id = ? AND status NOT IN ('COLLECTED', 'IN_TRANSIT', 'ARRIVED', 'HANDED_OVER')").run(reservationId);
+    await tx.execute('UPDATE reservations SET status = ?, updated_at = ? WHERE id = ?', [mode, ts, reservationId]);
+    await tx.execute('UPDATE food_allocations SET status = ? WHERE reservation_id = ?', [mode, reservationId]);
+    await tx.execute("UPDATE delivery_tasks SET status = 'CANCELLED' WHERE reservation_id = ? AND status NOT IN ('COLLECTED', 'IN_TRANSIT', 'ARRIVED', 'HANDED_OVER')", [reservationId]);
 
-    insertLedgerEntry(db, {
+    await insertLedgerEntry(tx, {
       batchId: res.batch_id,
       reservationId,
       donorOrgId: res.donor_org_id,
@@ -661,13 +641,13 @@ export function cancelOrExpireReservation(db, {
     });
 
     return {
-      reservation: db.prepare('SELECT * FROM reservations WHERE id = ?').get(reservationId),
+      reservation: await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [reservationId]),
       batch: batchAfter
     };
   });
 }
 
-export function confirmCollection(db, {
+export async function confirmCollection(db, {
   deliveryTaskId,
   custodyToken,
   verifiedOffline = false,
@@ -680,20 +660,20 @@ export function confirmCollection(db, {
   const ts = nowIso(now);
   const eventTime = occurredAt ? new Date(occurredAt) : now;
 
-  return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId);
+  return withTx(db, async (tx) => {
+    const task = await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]);
     if (!task) throw new DomainError('Delivery task not found', 404);
 
-    const reservation = db.prepare('SELECT * FROM reservations WHERE id = ?').get(task.reservation_id);
+    const reservation = await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [task.reservation_id]);
     if (!reservation || !['RESERVED', 'CONFIRMED'].includes(reservation.status)) {
       throw new DomainError(`Reservation cannot be collected in status ${reservation?.status}`, 409, 'INVALID_RESERVATION_STATE');
     }
 
-    const latestLease = db.prepare(`
+    const latestLease = await tx.queryOne(`
       SELECT * FROM custody_leases
       WHERE allocation_id = ?
       ORDER BY version DESC LIMIT 1
-    `).get(task.allocation_id);
+    `, [task.allocation_id]);
 
     if (custodyToken) {
       const check = verifyCustodyCode(custodyToken, {
@@ -711,36 +691,36 @@ export function confirmCollection(db, {
       }
     }
 
-    const upd = db.prepare(`
+    const upd = await tx.execute(`
       UPDATE food_batches
       SET reserved_qty = reserved_qty - ?,
           in_transit_qty = in_transit_qty + ?
       WHERE id = ? AND reserved_qty >= ?
-    `).run(reservation.approved_qty, reservation.approved_qty, task.batch_id, reservation.approved_qty);
+    `, [reservation.approved_qty, reservation.approved_qty, task.batch_id, reservation.approved_qty]);
 
     if (upd.changes !== 1) {
       throw new DomainError('Failed to move reserved stock to in-transit', 409);
     }
 
-    const batchAfter = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(task.batch_id);
-    db.prepare("UPDATE reservations SET status = 'COLLECTED', updated_at = ? WHERE id = ?").run(ts, reservation.id);
-    db.prepare("UPDATE delivery_tasks SET status = 'COLLECTED', collected_at = ? WHERE id = ?").run(eventTime.toISOString(), deliveryTaskId);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [task.batch_id]);
+    await tx.execute("UPDATE reservations SET status = 'COLLECTED', updated_at = ? WHERE id = ?", [ts, reservation.id]);
+    await tx.execute("UPDATE delivery_tasks SET status = 'COLLECTED', collected_at = ? WHERE id = ?", [eventTime.toISOString(), deliveryTaskId]);
     if (latestLease) {
-      db.prepare("UPDATE custody_leases SET status = 'USED' WHERE id = ?").run(latestLease.id);
+      await tx.execute("UPDATE custody_leases SET status = 'USED' WHERE id = ?", [latestLease.id]);
     }
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO handover_events (
         id, delivery_task_id, allocation_id, batch_id, custody_lease_id, event_type,
         verified_offline, qty, shortfall_qty, signed_proof, recorded_by, occurred_at, synced_at
       ) VALUES (?, ?, ?, ?, ?, 'COLLECTION', ?, ?, 0, ?, ?, ?, ?)
-    `).run(
+    `, [
       crypto.randomUUID(), deliveryTaskId, task.allocation_id, task.batch_id,
       latestLease ? latestLease.id : null, verifiedOffline ? 1 : 0, reservation.approved_qty,
       custodyToken || 'ONLINE_CONFIRM', actorUserId, eventTime.toISOString(), ts
-    );
+    ]);
 
-    insertLedgerEntry(db, {
+    await insertLedgerEntry(tx, {
       batchId: task.batch_id,
       reservationId: reservation.id,
       donorOrgId: task.donor_org_id,
@@ -756,14 +736,14 @@ export function confirmCollection(db, {
     });
 
     return {
-      deliveryTask: db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId),
-      reservation: db.prepare('SELECT * FROM reservations WHERE id = ?').get(reservation.id),
+      deliveryTask: await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]),
+      reservation: await tx.queryOne('SELECT * FROM reservations WHERE id = ?', [reservation.id]),
       batch: batchAfter
     };
   });
 }
 
-export function confirmNgoHandover(db, {
+export async function confirmNgoHandover(db, {
   deliveryTaskId,
   receivedQty,
   shortfallReason = '',
@@ -775,14 +755,14 @@ export function confirmNgoHandover(db, {
   const ts = nowIso(now);
   const recQty = Number(receivedQty);
 
-  return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId);
+  return withTx(db, async (tx) => {
+    const task = await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]);
     if (!task) throw new DomainError('Delivery task not found', 404);
     if (!['COLLECTED', 'IN_TRANSIT', 'ARRIVED', 'DELAYED'].includes(task.status)) {
       throw new DomainError(`Cannot confirm handover when task is ${task.status}`, 409);
     }
 
-    const allocation = db.prepare('SELECT * FROM food_allocations WHERE id = ?').get(task.allocation_id);
+    const allocation = await tx.queryOne('SELECT * FROM food_allocations WHERE id = ?', [task.allocation_id]);
     if (!Number.isInteger(recQty) || recQty < 0 || recQty > allocation.allocated_qty) {
       throw new DomainError(`Received quantity must be between 0 and ${allocation.allocated_qty}`);
     }
@@ -792,42 +772,42 @@ export function confirmNgoHandover(db, {
       throw new DomainError('A reason is required when received quantity is less than allocated quantity');
     }
 
-    db.prepare(`
+    await tx.execute(`
       UPDATE food_batches
       SET in_transit_qty = in_transit_qty - ?,
           received_qty = received_qty + ?,
           lost_rejected_qty = lost_rejected_qty + ?
       WHERE id = ? AND in_transit_qty >= ?
-    `).run(allocation.allocated_qty, recQty, shortfallQty, task.batch_id, allocation.allocated_qty);
+    `, [allocation.allocated_qty, recQty, shortfallQty, task.batch_id, allocation.allocated_qty]);
 
-    const batchAfter = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(task.batch_id);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [task.batch_id]);
     const newStatus = computeBatchStatus(batchAfter);
-    db.prepare('UPDATE food_batches SET status = ? WHERE id = ?').run(newStatus, task.batch_id);
+    await tx.execute('UPDATE food_batches SET status = ? WHERE id = ?', [newStatus, task.batch_id]);
     batchAfter.status = newStatus;
 
-    db.prepare(`
+    await tx.execute(`
       UPDATE food_allocations
       SET received_qty = ?, shortfall_qty = ?, shortfall_reason = ?, status = 'FULFILLED'
       WHERE id = ?
-    `).run(recQty, shortfallQty, shortfallReason || null, allocation.id);
+    `, [recQty, shortfallQty, shortfallReason || null, allocation.id]);
 
-    db.prepare("UPDATE reservations SET status = 'FULFILLED', updated_at = ? WHERE id = ?").run(ts, task.reservation_id);
-    db.prepare("UPDATE delivery_tasks SET status = 'HANDED_OVER', delivered_at = ? WHERE id = ?").run(ts, deliveryTaskId);
+    await tx.execute("UPDATE reservations SET status = 'FULFILLED', updated_at = ? WHERE id = ?", [ts, task.reservation_id]);
+    await tx.execute("UPDATE delivery_tasks SET status = 'HANDED_OVER', delivered_at = ? WHERE id = ?", [ts, deliveryTaskId]);
     if (task.volunteer_id) {
-      db.prepare("UPDATE volunteers SET availability = 'available' WHERE id = ?").run(task.volunteer_id);
+      await tx.execute("UPDATE volunteers SET availability = 'available' WHERE id = ?", [task.volunteer_id]);
     }
 
-    db.prepare(`
+    await tx.execute(`
       INSERT INTO handover_events (
         id, delivery_task_id, allocation_id, batch_id, custody_lease_id, event_type,
         verified_offline, qty, shortfall_qty, shortfall_reason, signed_proof, recorded_by, occurred_at, synced_at
       ) VALUES (?, ?, ?, ?, NULL, 'NGO_RECEIPT', 0, ?, ?, ?, 'NGO_CONFIRMED', ?, ?, ?)
-    `).run(
+    `, [
       crypto.randomUUID(), deliveryTaskId, allocation.id, task.batch_id,
       recQty, shortfallQty, shortfallReason || null, actorUserId, ts, ts
-    );
+    ]);
 
-    insertLedgerEntry(db, {
+    await insertLedgerEntry(tx, {
       batchId: task.batch_id,
       reservationId: task.reservation_id,
       donorOrgId: task.donor_org_id,
@@ -845,47 +825,47 @@ export function confirmNgoHandover(db, {
     });
 
     return {
-      allocation: db.prepare('SELECT * FROM food_allocations WHERE id = ?').get(allocation.id),
-      deliveryTask: db.prepare('SELECT * FROM delivery_tasks WHERE id = ?').get(deliveryTaskId),
+      allocation: await tx.queryOne('SELECT * FROM food_allocations WHERE id = ?', [allocation.id]),
+      deliveryTask: await tx.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [deliveryTaskId]),
       batch: batchAfter
     };
   });
 }
 
-export function closeBatch(db, { batchId, actorUserId, actorRole, reason = 'Batch closed', now = new Date() }) {
+export async function closeBatch(db, { batchId, actorUserId, actorRole, reason = 'Batch closed', now = new Date() }) {
   const ts = nowIso(now);
-  return withTx(db, () => {
-    const batchBefore = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+  return withTx(db, async (tx) => {
+    const batchBefore = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
     if (!batchBefore) throw new DomainError('Batch not found', 404);
 
-    // Cancel any uncollected reservations (releasing to closed)
-    const uncollected = db.prepare("SELECT * FROM reservations WHERE batch_id = ? AND status IN ('RESERVED', 'CONFIRMED')").all(batchId);
+    const uncollected = await tx.queryAll("SELECT * FROM reservations WHERE batch_id = ? AND status IN ('RESERVED', 'CONFIRMED')", [batchId]);
     let closedFromReserved = 0;
     for (const res of uncollected) {
-      db.prepare("UPDATE reservations SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(ts, res.id);
-      db.prepare("UPDATE food_allocations SET status = 'CANCELLED' WHERE reservation_id = ?").run(res.id);
-      db.prepare("UPDATE delivery_tasks SET status = 'CANCELLED' WHERE reservation_id = ?").run(res.id);
-      db.prepare("UPDATE custody_leases SET status = 'REVOKED', revocation_acked_at = ? WHERE reservation_id = ? AND status IN ('ACTIVE', 'REVOCATION_PENDING')").run(ts, res.id);
+      await tx.execute("UPDATE reservations SET status = 'CANCELLED', updated_at = ? WHERE id = ?", [ts, res.id]);
+      await tx.execute("UPDATE food_allocations SET status = 'CANCELLED' WHERE reservation_id = ?", [res.id]);
+      await tx.execute("UPDATE delivery_tasks SET status = 'CANCELLED' WHERE reservation_id = ?", [res.id]);
+      await tx.execute("UPDATE custody_leases SET status = 'REVOKED', revocation_acked_at = ? WHERE reservation_id = ? AND status IN ('ACTIVE', 'REVOCATION_PENDING')", [ts, res.id]);
       closedFromReserved += res.approved_qty;
     }
 
     const totalClosing = batchBefore.available_qty + closedFromReserved;
-    db.prepare(`
+    await tx.execute(`
       UPDATE food_batches
       SET available_qty = 0,
           reserved_qty = 0,
           closed_qty = closed_qty + ?,
           status = 'CLOSED'
       WHERE id = ?
-    `).run(totalClosing, batchId);
+    `, [totalClosing, batchId]);
 
-    db.prepare("UPDATE food_listings SET status = 'CLOSED' WHERE id = ?").run(batchBefore.listing_id);
+    await tx.execute("UPDATE food_listings SET status = 'CLOSED' WHERE id = ?", [batchBefore.listing_id]);
 
-    const batchAfter = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
     if (totalClosing > 0) {
-      insertLedgerEntry(db, {
+      const listing = await tx.queryOne('SELECT donor_org_id FROM food_listings WHERE id = ?', [batchBefore.listing_id]);
+      await insertLedgerEntry(tx, {
         batchId,
-        donorOrgId: db.prepare('SELECT donor_org_id FROM food_listings WHERE id = ?').get(batchBefore.listing_id).donor_org_id,
+        donorOrgId: listing.donor_org_id,
         eventType: 'BATCH_CLOSED',
         qty: totalClosing,
         batchAfter,
@@ -900,14 +880,11 @@ export function closeBatch(db, { batchId, actorUserId, actorRole, reason = 'Batc
   });
 }
 
-/**
- * TC-14: Rebuild balances from the append-only reservation_ledger and verify consistency.
- */
-export function rebuildAndVerifyBatchBalances(db, batchId) {
-  const batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+export async function rebuildAndVerifyBatchBalances(db, batchId) {
+  const batch = await db.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
   if (!batch) throw new DomainError('Batch not found', 404);
 
-  const entries = db.prepare('SELECT * FROM reservation_ledger WHERE batch_id = ? ORDER BY id ASC').all(batchId);
+  const entries = await db.queryAll('SELECT * FROM reservation_ledger WHERE batch_id = ? ORDER BY id ASC', [batchId]);
   if (entries.length === 0) {
     throw new DomainError('No ledger entries found for batch', 404);
   }
@@ -924,16 +901,15 @@ export function rebuildAndVerifyBatchBalances(db, batchId) {
 
   for (const e of entries) {
     if (e.event_type === 'LISTING_CREATED') {
-      rebuilt.listed_qty += e.qty;
+      rebuilt.listed_qty += Number(e.qty);
     }
-    // The ledger stores the post-event snapshot; we also verify conservation at every step
     const stepSum =
-      e.available_after +
-      e.reserved_after +
-      e.in_transit_after +
-      e.received_after +
-      e.lost_rejected_after +
-      e.closed_after;
+      Number(e.available_after) +
+      Number(e.reserved_after) +
+      Number(e.in_transit_after) +
+      Number(e.received_after) +
+      Number(e.lost_rejected_after) +
+      Number(e.closed_after);
     if (stepSum !== rebuilt.listed_qty) {
       return {
         consistent: false,
@@ -942,35 +918,35 @@ export function rebuildAndVerifyBatchBalances(db, batchId) {
         rebuilt
       };
     }
-    rebuilt.available_qty = e.available_after;
-    rebuilt.reserved_qty = e.reserved_after;
-    rebuilt.in_transit_qty = e.in_transit_after;
-    rebuilt.received_qty = e.received_after;
-    rebuilt.lost_rejected_qty = e.lost_rejected_after;
-    rebuilt.closed_qty = e.closed_after;
+    rebuilt.available_qty = Number(e.available_after);
+    rebuilt.reserved_qty = Number(e.reserved_after);
+    rebuilt.in_transit_qty = Number(e.in_transit_after);
+    rebuilt.received_qty = Number(e.received_after);
+    rebuilt.lost_rejected_qty = Number(e.lost_rejected_after);
+    rebuilt.closed_qty = Number(e.closed_after);
   }
 
   const matchesStored =
-    rebuilt.listed_qty === batch.listed_qty &&
-    rebuilt.available_qty === batch.available_qty &&
-    rebuilt.reserved_qty === batch.reserved_qty &&
-    rebuilt.in_transit_qty === batch.in_transit_qty &&
-    rebuilt.received_qty === batch.received_qty &&
-    rebuilt.lost_rejected_qty === batch.lost_rejected_qty &&
-    rebuilt.closed_qty === batch.closed_qty;
+    rebuilt.listed_qty === Number(batch.listed_qty) &&
+    rebuilt.available_qty === Number(batch.available_qty) &&
+    rebuilt.reserved_qty === Number(batch.reserved_qty) &&
+    rebuilt.in_transit_qty === Number(batch.in_transit_qty) &&
+    rebuilt.received_qty === Number(batch.received_qty) &&
+    rebuilt.lost_rejected_qty === Number(batch.lost_rejected_qty) &&
+    rebuilt.closed_qty === Number(batch.closed_qty);
 
   const totalAccounted =
-    batch.available_qty +
-    batch.reserved_qty +
-    batch.in_transit_qty +
-    batch.received_qty +
-    batch.lost_rejected_qty +
-    batch.closed_qty;
+    Number(batch.available_qty) +
+    Number(batch.reserved_qty) +
+    Number(batch.in_transit_qty) +
+    Number(batch.received_qty) +
+    Number(batch.lost_rejected_qty) +
+    Number(batch.closed_qty);
 
   return {
-    consistent: matchesStored && totalAccounted === batch.listed_qty,
+    consistent: matchesStored && totalAccounted === Number(batch.listed_qty),
     matchesStored,
-    conservationHolds: totalAccounted === batch.listed_qty,
+    conservationHolds: totalAccounted === Number(batch.listed_qty),
     batch,
     rebuilt,
     ledgerCount: entries.length

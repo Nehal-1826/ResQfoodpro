@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { hashPassword } from './middleware/auth.js';
 import {
   createListingAndBatch,
@@ -7,12 +6,17 @@ import {
   assignVolunteer
 } from './services/ledgerService.js';
 
-export function seedIfEmpty(db) {
-  const userCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
-  if (userCount > 0) return false;
+export async function seedIfEmpty(db) {
+  const row = await db.queryOne('SELECT COUNT(*) AS cnt FROM users');
+  if (Number(row?.cnt || 0) > 0) return false;
 
+  // Use daytime reference for seeded demo data so seeding works at any hour
   const now = new Date();
-  const ts = now.toISOString();
+  const seedNow = new Date(now);
+  if (seedNow.getHours() >= 17) {
+    seedNow.setHours(13, 0, 0, 0);
+  }
+  const ts = seedNow.toISOString();
   const passHash = hashPassword('password123');
 
   const users = [
@@ -26,12 +30,11 @@ export function seedIfEmpty(db) {
     { id: 'u-vol-2', email: 'nehal.vol@resqfood.org', full_name: 'Nehal K S (Volunteer)', role: 'volunteer', phone: '+91-98420-40002' }
   ];
 
-  const insertUser = db.prepare(`
-    INSERT INTO users (id, email, password_hash, full_name, role, phone, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
-  `);
   for (const u of users) {
-    insertUser.run(u.id, u.email, passHash, u.full_name, u.role, u.phone, ts);
+    await db.execute(`
+      INSERT INTO users (id, email, password_hash, full_name, role, phone, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
+    `, [u.id, u.email, passHash, u.full_name, u.role, u.phone, ts]);
   }
 
   const orgs = [
@@ -39,6 +42,7 @@ export function seedIfEmpty(db) {
       id: 'org-donor-1',
       user_id: 'u-donor-1',
       org_type: 'donor',
+      donor_type: 'restaurant',
       name: 'Hotel Anand Bhavan (Junction)',
       address: '14 Omalur Main Rd, Junction, Salem 636005',
       city: 'Salem',
@@ -54,6 +58,7 @@ export function seedIfEmpty(db) {
       id: 'org-donor-2',
       user_id: 'u-donor-2',
       org_type: 'donor',
+      donor_type: 'restaurant',
       name: 'Grand Estancia Banquet Hall',
       address: 'NH-44 Bangalore Bypass, Salem 636004',
       city: 'Salem',
@@ -69,6 +74,7 @@ export function seedIfEmpty(db) {
       id: 'org-ngo-1',
       user_id: 'u-ngo-1',
       org_type: 'ngo',
+      donor_type: 'restaurant',
       name: 'Hope Meals Trust',
       address: '22 Sona Nagar, Suramangalam, Salem 636005',
       city: 'Salem',
@@ -84,6 +90,7 @@ export function seedIfEmpty(db) {
       id: 'org-ngo-2',
       user_id: 'u-ngo-2',
       org_type: 'ngo',
+      donor_type: 'restaurant',
       name: 'Salem Care Shelter',
       address: '8 Cherry Road, Hasthampatti, Salem 636007',
       city: 'Salem',
@@ -99,6 +106,7 @@ export function seedIfEmpty(db) {
       id: 'org-ngo-3',
       user_id: 'u-ngo-3',
       org_type: 'ngo',
+      donor_type: 'restaurant',
       name: 'Annai Seva Foundation',
       address: '45 Five Roads, Meyyanur, Salem 636004',
       city: 'Salem',
@@ -112,35 +120,33 @@ export function seedIfEmpty(db) {
     }
   ];
 
-  const insertOrg = db.prepare(`
-    INSERT INTO organisations (
-      id, user_id, org_type, name, address, city, lat, lng,
-      capacity_meals, accepted_categories, contact_person, contact_phone, fssai_reg, verified, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `);
   for (const o of orgs) {
-    insertOrg.run(
-      o.id, o.user_id, o.org_type, o.name, o.address, o.city, o.lat, o.lng,
+    await db.execute(`
+      INSERT INTO organisations (
+        id, user_id, org_type, donor_type, name, address, city, lat, lng,
+        capacity_meals, accepted_categories, contact_person, contact_phone, fssai_reg, verified, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `, [
+      o.id, o.user_id, o.org_type, o.donor_type, o.name, o.address, o.city, o.lat, o.lng,
       o.capacity_meals, o.accepted_categories, o.contact_person, o.contact_phone, o.fssai_reg, ts
-    );
+    ]);
   }
 
-  db.prepare(`
+  await db.execute(`
     INSERT INTO volunteers (id, user_id, vehicle_type, capacity_meals, city, lat, lng, availability, created_at)
     VALUES (?, ?, ?, ?, 'Salem', ?, ?, 'available', ?)
-  `).run('vol-1', 'u-vol-1', 'Insulated Cargo Scooter', 80, 11.6680, 78.1380, ts);
+  `, ['vol-1', 'u-vol-1', 'Insulated Cargo Scooter', 80, 11.6680, 78.1380, ts]);
 
-  db.prepare(`
+  await db.execute(`
     INSERT INTO volunteers (id, user_id, vehicle_type, capacity_meals, city, lat, lng, availability, created_at)
     VALUES (?, ?, ?, ?, 'Salem', ?, ?, 'available', ?)
-  `).run('vol-2', 'u-vol-2', 'Refrigerated Van', 200, 11.6740, 78.1310, ts);
+  `, ['vol-2', 'u-vol-2', 'Refrigerated Van', 200, 11.6740, 78.1310, ts]);
 
-  // Seed 2 realistic food listings & batches
-  const in3Hours = new Date(now.getTime() + 3 * 3600 * 1000).toISOString();
-  const in5Hours = new Date(now.getTime() + 5 * 3600 * 1000).toISOString();
-  const prepared1hAgo = new Date(now.getTime() - 1 * 3600 * 1000).toISOString();
+  const in3Hours = new Date(seedNow.getTime() + 3 * 3600 * 1000).toISOString();
+  const in5Hours = new Date(seedNow.getTime() + 5 * 3600 * 1000).toISOString();
+  const prepared1hAgo = new Date(seedNow.getTime() - 1 * 3600 * 1000).toISOString();
 
-  const b1 = createListingAndBatch(db, {
+  const b1 = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'South Indian Veg Meals & Sambar Rice',
@@ -166,16 +172,19 @@ export function seedIfEmpty(db) {
         sourceClassification: 'donor-declared'
       }
     ],
-    now
+    now: seedNow
   });
 
-  const b2 = createListingAndBatch(db, {
+  await createListingAndBatch(db, {
     donorOrgId: 'org-donor-2',
     actorUserId: 'u-donor-2',
     foodName: 'Artisan Bread Loaves & Croissants',
     category: 'Bakery',
     qty: 60,
     unit: 'packs',
+    isFree: false,
+    originalPrice: 100,
+    discountedPrice: 40,
     description: 'Unserved breakfast bakery assortment, sealed individually.',
     allergens: 'Gluten, Dairy',
     storageNotes: 'Ambient dry storage',
@@ -195,42 +204,40 @@ export function seedIfEmpty(db) {
         sourceClassification: 'label-derived'
       }
     ],
-    now
+    now: seedNow
   });
 
-  // Pre-seed a partial allocation on Batch 1 so multi-NGO & custody QR are immediately visible!
-  const req1 = submitDonationRequest(db, {
+  const req1 = await submitDonationRequest(db, {
     batchId: b1.batchId,
     ngoOrgId: 'org-ngo-1',
     actorUserId: 'u-ngo-1',
     requestedQty: 40,
     requestKey: 'seed-req-1',
     notes: 'For afternoon community kitchen distribution',
-    now
+    now: seedNow
   });
-  const approved1 = approveRequestAndReserve(db, {
+  const approved1 = await approveRequestAndReserve(db, {
     requestId: req1.request.id,
     actorUserId: 'u-donor-1',
     actorRole: 'donor',
-    now
+    now: seedNow
   });
-  assignVolunteer(db, {
+  await assignVolunteer(db, {
     deliveryTaskId: approved1.deliveryTask.id,
     volunteerId: 'vol-1',
     actorUserId: 'u-donor-1',
     actorRole: 'donor',
-    now
+    now: seedNow
   });
 
-  // Also add a pending request from NGO 2 for 35 meals on Batch 1
-  submitDonationRequest(db, {
+  await submitDonationRequest(db, {
     batchId: b1.batchId,
     ngoOrgId: 'org-ngo-2',
     actorUserId: 'u-ngo-2',
     requestedQty: 35,
     requestKey: 'seed-req-2',
     notes: 'Evening shelter dinner requirement',
-    now
+    now: seedNow
   });
 
   return true;

@@ -27,23 +27,23 @@ function daytimeNow() {
   return d;
 }
 
-function setupTestDb() {
-  const db = createDatabase(':memory:');
-  seedIfEmpty(db);
+async function setupTestDb() {
+  const db = await createDatabase({ sqlitePath: ':memory:' });
+  await seedIfEmpty(db);
   return db;
 }
 
-test('TC-01: Idempotent request key prevents duplicate submission', () => {
-  const db = setupTestDb();
-  const batch = db.prepare('SELECT id FROM food_batches LIMIT 1').get();
-  const r1 = submitDonationRequest(db, {
+test('TC-01: Idempotent request key prevents duplicate submission', async () => {
+  const db = await setupTestDb();
+  const batch = await db.queryOne('SELECT id FROM food_batches LIMIT 1');
+  const r1 = await submitDonationRequest(db, {
     batchId: batch.id,
     ngoOrgId: 'org-ngo-3',
     actorUserId: 'u-ngo-3',
     requestedQty: 10,
     requestKey: 'idem-key-123'
   });
-  const r2 = submitDonationRequest(db, {
+  const r2 = await submitDonationRequest(db, {
     batchId: batch.id,
     ngoOrgId: 'org-ngo-3',
     actorUserId: 'u-ngo-3',
@@ -55,10 +55,10 @@ test('TC-01: Idempotent request key prevents duplicate submission', () => {
   assert.equal(r1.request.id, r2.request.id);
 });
 
-test('TC-02 & TC-03: Concurrent/parallel approvals never exceed listed or go negative', () => {
-  const db = setupTestDb();
+test('TC-02 & TC-03: Concurrent/parallel approvals never exceed listed or go negative', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
-  const { batchId } = createListingAndBatch(db, {
+  const { batchId } = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Test Meals',
@@ -71,10 +71,9 @@ test('TC-02 & TC-03: Concurrent/parallel approvals never exceed listed or go neg
     now
   });
 
-  // 10 NGOs request 10 meals each (total 100 > 30 available)
   const reqIds = [];
   for (let i = 0; i < 10; i++) {
-    const r = submitDonationRequest(db, {
+    const r = await submitDonationRequest(db, {
       batchId,
       ngoOrgId: i % 2 === 0 ? 'org-ngo-1' : 'org-ngo-2',
       actorUserId: i % 2 === 0 ? 'u-ngo-1' : 'u-ngo-2',
@@ -89,7 +88,7 @@ test('TC-02 & TC-03: Concurrent/parallel approvals never exceed listed or go neg
   let failed = 0;
   for (const id of reqIds) {
     try {
-      approveRequestAndReserve(db, { requestId: id, actorUserId: 'u-donor-1', now });
+      await approveRequestAndReserve(db, { requestId: id, actorUserId: 'u-donor-1', now });
       succeeded++;
     } catch {
       failed++;
@@ -99,16 +98,16 @@ test('TC-02 & TC-03: Concurrent/parallel approvals never exceed listed or go neg
   assert.equal(succeeded, 3);
   assert.equal(failed, 7);
 
-  const batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+  const batch = await db.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
   assert.equal(batch.available_qty, 0);
   assert.equal(batch.reserved_qty, 30);
-  assert.equal(rebuildAndVerifyBatchBalances(db, batchId).consistent, true);
+  assert.equal((await rebuildAndVerifyBatchBalances(db, batchId)).consistent, true);
 });
 
-test('TC-04 & TC-12: Reject request exceeding available or past consume-by deadline', () => {
-  const db = setupTestDb();
+test('TC-04 & TC-12: Reject request exceeding available or past consume-by deadline', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
-  const { batchId } = createListingAndBatch(db, {
+  const { batchId } = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Short Window Food',
@@ -121,34 +120,36 @@ test('TC-04 & TC-12: Reject request exceeding available or past consume-by deadl
     now
   });
 
-  assert.throws(() => {
-    submitDonationRequest(db, {
+  await assert.rejects(
+    () => submitDonationRequest(db, {
       batchId,
       ngoOrgId: 'org-ngo-1',
       actorUserId: 'u-ngo-1',
       requestedQty: 25,
       requestKey: 'over-req',
       now
-    });
-  }, /only 20 available/);
+    }),
+    /only 20 available/
+  );
 
   const future = new Date(now.getTime() + 3 * 3600 * 1000);
-  assert.throws(() => {
-    submitDonationRequest(db, {
+  await assert.rejects(
+    () => submitDonationRequest(db, {
       batchId,
       ngoOrgId: 'org-ngo-1',
       actorUserId: 'u-ngo-1',
       requestedQty: 5,
       requestKey: 'late-req',
       now: future
-    });
-  }, /consume-by deadline/);
+    }),
+    /consume-by deadline/
+  );
 });
 
-test('TC-05, TC-06, TC-09: Cancel/expire releases quantity for reallocation & preserves ledger', () => {
-  const db = setupTestDb();
+test('TC-05, TC-06, TC-09: Cancel/expire releases quantity for reallocation & preserves ledger', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
-  const { batchId } = createListingAndBatch(db, {
+  const { batchId } = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Reallocatable Batch',
@@ -161,34 +162,32 @@ test('TC-05, TC-06, TC-09: Cancel/expire releases quantity for reallocation & pr
     now
   });
 
-  const reqA = submitDonationRequest(db, {
+  const reqA = await submitDonationRequest(db, {
     batchId, ngoOrgId: 'org-ngo-1', actorUserId: 'u-ngo-1', requestedQty: 30, requestKey: 'realloc-a', now
   });
-  const appA = approveRequestAndReserve(db, { requestId: reqA.request.id, actorUserId: 'u-donor-1', now });
+  const appA = await approveRequestAndReserve(db, { requestId: reqA.request.id, actorUserId: 'u-donor-1', now });
 
-  // Cancel before collection -> releases 30 back to available
-  cancelOrExpireReservation(db, { reservationId: appA.reservation.id, mode: 'CANCELLED', actorUserId: 'u-ngo-1', now });
+  await cancelOrExpireReservation(db, { reservationId: appA.reservation.id, mode: 'CANCELLED', actorUserId: 'u-ngo-1', now });
 
-  let batch = db.prepare('SELECT * FROM food_batches WHERE id = ?').get(batchId);
+  const batch = await db.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
   assert.equal(batch.available_qty, 50);
   assert.equal(batch.reserved_qty, 0);
 
-  // Reallocate 40 to NGO 2
-  const reqB = submitDonationRequest(db, {
+  const reqB = await submitDonationRequest(db, {
     batchId, ngoOrgId: 'org-ngo-2', actorUserId: 'u-ngo-2', requestedQty: 40, requestKey: 'realloc-b', now
   });
-  approveRequestAndReserve(db, { requestId: reqB.request.id, actorUserId: 'u-donor-1', now });
+  await approveRequestAndReserve(db, { requestId: reqB.request.id, actorUserId: 'u-donor-1', now });
 
-  const verify = rebuildAndVerifyBatchBalances(db, batchId);
+  const verify = await rebuildAndVerifyBatchBalances(db, batchId);
   assert.equal(verify.consistent, true);
   assert.equal(verify.rebuilt.available_qty, 10);
   assert.equal(verify.rebuilt.reserved_qty, 40);
 });
 
-test('TC-07 & TC-10: Collected food is never released by expiry; shortfall is recorded with reason', () => {
-  const db = setupTestDb();
+test('TC-07 & TC-10: Collected food is never released by expiry; shortfall is recorded with reason', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
-  const { batchId } = createListingAndBatch(db, {
+  const { batchId } = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Full Lifecycle Batch',
@@ -201,15 +200,15 @@ test('TC-07 & TC-10: Collected food is never released by expiry; shortfall is re
     now
   });
 
-  const req = submitDonationRequest(db, {
+  const req = await submitDonationRequest(db, {
     batchId, ngoOrgId: 'org-ngo-1', actorUserId: 'u-ngo-1', requestedQty: 40, requestKey: 'life-1', now
   });
-  const app = approveRequestAndReserve(db, { requestId: req.request.id, actorUserId: 'u-donor-1', now });
-  const assigned = assignVolunteer(db, {
+  const app = await approveRequestAndReserve(db, { requestId: req.request.id, actorUserId: 'u-donor-1', now });
+  const assigned = await assignVolunteer(db, {
     deliveryTaskId: app.deliveryTask.id, volunteerId: 'vol-2', actorUserId: 'u-donor-1', actorRole: 'donor', now
   });
 
-  confirmCollection(db, {
+  await confirmCollection(db, {
     deliveryTaskId: app.deliveryTask.id,
     custodyToken: assigned.custodyLease.custody_token,
     verifiedOffline: true,
@@ -218,13 +217,12 @@ test('TC-07 & TC-10: Collected food is never released by expiry; shortfall is re
     now
   });
 
-  // Expiry attempt after collection must fail
-  assert.throws(() => {
-    cancelOrExpireReservation(db, { reservationId: app.reservation.id, mode: 'EXPIRED', now });
-  }, /Cannot expired reservation in status COLLECTED/);
+  await assert.rejects(
+    () => cancelOrExpireReservation(db, { reservationId: app.reservation.id, mode: 'EXPIRED', now }),
+    /Cannot expired reservation in status COLLECTED/
+  );
 
-  // Confirm NGO receipt with shortfall of 5
-  confirmNgoHandover(db, {
+  await confirmNgoHandover(db, {
     deliveryTaskId: app.deliveryTask.id,
     receivedQty: 35,
     shortfallReason: '5 meal trays spilled in transit',
@@ -233,23 +231,22 @@ test('TC-07 & TC-10: Collected food is never released by expiry; shortfall is re
     now
   });
 
-  const verify = rebuildAndVerifyBatchBalances(db, batchId);
+  const verify = await rebuildAndVerifyBatchBalances(db, batchId);
   assert.equal(verify.consistent, true);
   assert.equal(verify.rebuilt.received_qty, 35);
   assert.equal(verify.rebuilt.lost_rejected_qty, 5);
   assert.equal(verify.rebuilt.in_transit_qty, 0);
 });
 
-test('TC-16, TC-17, TC-18, TC-19: Offline Ed25519 custody verification, tampering, revocation & backup lease', () => {
-  const db = setupTestDb();
+test('TC-16, TC-17, TC-18, TC-19: Offline Ed25519 custody verification, tampering, revocation & backup lease', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
   const consumeBy = new Date(now.getTime() + 2 * 3600 * 1000).toISOString();
 
-  // TC-19: Lease leaves time for a backup NGO
   const leaseIso = computeBackupPreservingLease({ now, consumeBy });
   assert.ok(new Date(leaseIso).getTime() < new Date(consumeBy).getTime() - 20 * 60000);
 
-  const { batchId } = createListingAndBatch(db, {
+  const { batchId } = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Custody Test Batch',
@@ -262,19 +259,17 @@ test('TC-16, TC-17, TC-18, TC-19: Offline Ed25519 custody verification, tamperin
     now
   });
 
-  const req = submitDonationRequest(db, {
+  const req = await submitDonationRequest(db, {
     batchId, ngoOrgId: 'org-ngo-1', actorUserId: 'u-ngo-1', requestedQty: 20, requestKey: 'cust-1', now
   });
-  const app = approveRequestAndReserve(db, { requestId: req.request.id, actorUserId: 'u-donor-1', now });
-  const assigned1 = assignVolunteer(db, {
+  const app = await approveRequestAndReserve(db, { requestId: req.request.id, actorUserId: 'u-donor-1', now });
+  const assigned1 = await assignVolunteer(db, {
     deliveryTaskId: app.deliveryTask.id, volunteerId: 'vol-2', actorUserId: 'u-donor-1', actorRole: 'donor', now
   });
 
-  // TC-16: Valid code verifies offline
   const validCheck = verifyCustodyCode(assigned1.custodyLease.custody_token, { now });
   assert.equal(validCheck.valid, true);
 
-  // TC-17: Tampered code is rejected
   const decoded = JSON.parse(Buffer.from(assigned1.custodyLease.custody_token, 'base64url').toString('utf8'));
   decoded.qty = 999;
   const tamperedToken = Buffer.from(JSON.stringify(decoded), 'utf8').toString('base64url');
@@ -282,28 +277,26 @@ test('TC-16, TC-17, TC-18, TC-19: Offline Ed25519 custody verification, tamperin
   assert.equal(tamperedCheck.valid, false);
   assert.match(tamperedCheck.reason, /Invalid cryptographic signature/);
 
-  // TC-18: Reassignment blocked until revocation is acknowledged
-  assert.throws(() => {
-    assignVolunteer(db, {
+  await assert.rejects(
+    () => assignVolunteer(db, {
       deliveryTaskId: app.deliveryTask.id, volunteerId: 'vol-1', actorUserId: 'u-donor-1', actorRole: 'donor', now
-    });
-  }, /Cannot reassign while previous custody code is still active/);
+    }),
+    /Cannot reassign while previous custody code is still active/
+  );
 
-  // Volunteer acknowledges revocation -> reassignment succeeds with version 2
-  acknowledgeRevocation(db, { leaseId: assigned1.custodyLease.id, volunteerId: 'vol-2', now });
-  const assigned2 = assignVolunteer(db, {
+  await acknowledgeRevocation(db, { leaseId: assigned1.custodyLease.id, volunteerId: 'vol-2', now });
+  const assigned2 = await assignVolunteer(db, {
     deliveryTaskId: app.deliveryTask.id, volunteerId: 'vol-1', actorUserId: 'u-donor-1', actorRole: 'donor', now
   });
   assert.equal(assigned2.custodyLease.version, 2);
 
-  // Old v1 code is rejected as superseded against minValidVersion=2
   const supersededCheck = verifyCustodyCode(assigned1.custodyLease.custody_token, { now, minValidVersion: 2 });
   assert.equal(supersededCheck.valid, false);
   assert.match(supersededCheck.reason, /Superseded/);
 });
 
 test('TC-13 & TC-15: API enforces location privacy and role-limited QR scan', async () => {
-  const db = setupTestDb();
+  const db = await setupTestDb();
   const app = createApp({ db });
   app.set('verifyTokenFn', verifyToken);
   const server = http.createServer(app);
@@ -312,22 +305,19 @@ test('TC-13 & TC-15: API enforces location privacy and role-limited QR scan', as
   const base = `http://localhost:${port}/api`;
 
   try {
-    // Login as NGO 3 (not a participant in seeded task) and as Donor 1
     const ngo3Login = await fetch(`${base}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'seva@resqfood.org', password: 'password123' })
     }).then((r) => r.json());
 
-    const task = db.prepare('SELECT * FROM delivery_tasks LIMIT 1').get();
+    const task = await db.queryOne('SELECT * FROM delivery_tasks LIMIT 1');
 
-    // TC-13: Unauthorised NGO 3 requests volunteer location -> 403
     const locRes = await fetch(`${base}/deliveries/${task.id}/location`, {
       headers: { Authorization: `Bearer ${ngo3Login.token}` }
     });
     assert.equal(locRes.status, 403);
 
-    // TC-15: Public QR scan hides personal/ledger data
     const qrRes = await fetch(`${base}/qr/scan?batchId=${task.batch_id}`).then((r) => r.json());
     assert.equal(qrRes.scannedAsRole, 'public');
     assert.ok(qrRes.foodName);
@@ -337,14 +327,13 @@ test('TC-13 & TC-15: API enforces location privacy and role-limited QR scan', as
   }
 });
 
-test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listing isolation', () => {
-  const db = setupTestDb();
+test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listing isolation', async () => {
+  const db = await setupTestDb();
   const now = daytimeNow();
   const validConsume = new Date(now.getTime() + 4 * 3600 * 1000).toISOString();
 
-  // Reject price > 50% of original price
-  assert.throws(() => {
-    createListingAndBatch(db, {
+  await assert.rejects(
+    () => createListingAndBatch(db, {
       donorOrgId: 'org-donor-1',
       actorUserId: 'u-donor-1',
       foodName: 'Overpriced Meal',
@@ -359,11 +348,11 @@ test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listi
       lng: 78.13,
       address: 'Salem',
       now
-    });
-  }, /50% or less/);
+    }),
+    /50% or less/
+  );
 
-  // Accept price <= 50% of original price
-  const ok = createListingAndBatch(db, {
+  const ok = await createListingAndBatch(db, {
     donorOrgId: 'org-donor-1',
     actorUserId: 'u-donor-1',
     foodName: 'Fair Discounted Meal',
@@ -381,11 +370,10 @@ test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listi
   });
   assert.ok(ok.batchId);
 
-  // Reject pickup/delivery after 8:00 PM
   const after8Pm = new Date(now);
   after8Pm.setHours(20, 30, 0, 0);
-  assert.throws(() => {
-    createListingAndBatch(db, {
+  await assert.rejects(
+    () => createListingAndBatch(db, {
       donorOrgId: 'org-donor-1',
       actorUserId: 'u-donor-1',
       foodName: 'Late Night Meal',
@@ -397,6 +385,7 @@ test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listi
       lng: 78.13,
       address: 'Salem',
       now
-    });
-  }, /8:00 PM/);
+    }),
+    /8:00 PM/
+  );
 });
