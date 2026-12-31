@@ -24,7 +24,20 @@ import {
 
 export function createApp({ db, io = null }) {
   const app = express();
-  app.use(cors());
+  const allowedOrigins = (process.env.RESQFOOD_CLIENT_URL || 'https://resqfoodpro.vercel.app')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (process.env.NODE_ENV !== 'production') {
+    allowedOrigins.push('http://localhost:5173', 'http://127.0.0.1:5173');
+  }
+  app.use(cors({
+    origin(origin, cb) {
+      if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+      return cb(new Error('CORS: Origin not allowed'));
+    },
+    credentials: true
+  }));
   app.use(express.json({ limit: '2mb' }));
 
   const emitEvent = (event, payload) => {

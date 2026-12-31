@@ -16,4 +16,4 @@ services:
       - key: RESQFOOD_JWT_SECRET
         generateValue: true
       - key: RESQFOOD_CLIENT_URL
-        value: https://resqfoodpro.netlify.app
+        value: https://resqfoodpro.vercel.app

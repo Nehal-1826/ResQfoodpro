@@ -16,8 +16,16 @@ async function start() {
   const app = createApp({ db });
   app.set('verifyTokenFn', verifyToken);
   const server = http.createServer(app);
+  const allowedOrigins = (process.env.RESQFOOD_CLIENT_URL || 'https://resqfoodpro.vercel.app')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (process.env.NODE_ENV !== 'production') {
+    allowedOrigins.push('http://localhost:5173', 'http://127.0.0.1:5173');
+  }
+
   const io = new SocketIOServer(server, {
-    cors: { origin: process.env.RESQFOOD_CLIENT_URL || '*' }
+    cors: { origin: allowedOrigins, credentials: true }
   });
   app.set('io', io);
 
