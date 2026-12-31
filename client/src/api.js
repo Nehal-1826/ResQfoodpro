@@ -1,4 +1,8 @@
-const API_BASE = '/api';
+import { handleLocalFallback } from './localDemoBackend';
+
+const API_BASE = import.meta.env.VITE_API_BASE
+  ? `${import.meta.env.VITE_API_BASE.replace(/\/$/, '')}/api`
+  : '/api';
 
 export function getToken() {
   return localStorage.getItem('resqfood_token');
@@ -16,15 +20,28 @@ export async function apiFetch(path, options = {}) {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(options.headers || {})
   };
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`);
-    err.status = res.status;
-    err.code = data.code;
+
+  try {
+    const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      // Static hosting (e.g. Netlify SPA fallback returning index.html for /api/*)
+      return await handleLocalFallback(path, options);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      err.code = data.code;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err.name === 'TypeError' && !import.meta.env.VITE_API_BASE) {
+      return await handleLocalFallback(path, options);
+    }
     throw err;
   }
-  return data;
 }
 
 /**
