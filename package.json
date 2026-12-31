@@ -1,0 +1,15 @@
+{
+  "name": "resqfoodpro",
+  "version": "1.0.0",
+  "description": "ResQFood: Integrated Surplus Food Redistribution and Intelligent Reservation Management System",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "start": "npm --prefix server start",
+    "build": "npm --prefix client run build",
+    "test": "node --test server/tests/resqfood.test.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
