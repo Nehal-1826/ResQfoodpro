@@ -17,12 +17,40 @@ async function start() {
   app.set('verifyTokenFn', verifyToken);
   const server = http.createServer(app);
   const io = new SocketIOServer(server, {
-    cors: { origin: '*' }
+    cors: { origin: process.env.RESQFOOD_CLIENT_URL || '*' }
   });
   app.set('io', io);
 
-  io.on('connection', (socket) => {
-    socket.emit('connected', { message: 'ResQFood Real-Time Sync Active' });
+  // Authenticate every Socket.IO connection with JWT
+  io.use((socket, next) => {
+    const token = socket.handshake.auth?.token;
+    if (!token) {
+      return next(new Error('Authentication required'));
+    }
+    try {
+      socket.user = verifyToken(token);
+      next();
+    } catch {
+      next(new Error('Invalid or expired token'));
+    }
+  });
+
+  io.on('connection', async (socket) => {
+    try {
+      const u = socket.user;
+      if (u.role === 'admin') {
+        socket.join('role:admin');
+      } else if (u.role === 'donor' || u.role === 'ngo') {
+        const org = await db.queryOne('SELECT id FROM organisations WHERE user_id = ?', [u.id]);
+        if (org) socket.join(`org:${org.id}`);
+      } else if (u.role === 'volunteer') {
+        const vol = await db.queryOne('SELECT id FROM volunteers WHERE user_id = ?', [u.id]);
+        if (vol) socket.join(`vol:${vol.id}`);
+      }
+      socket.emit('connected', { message: 'ResQFood Real-Time Sync Active' });
+    } catch {
+      socket.disconnect(true);
+    }
   });
 
   setInterval(async () => {

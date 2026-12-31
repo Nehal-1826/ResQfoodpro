@@ -10,11 +10,11 @@ export async function seedIfEmpty(db) {
   const row = await db.queryOne('SELECT COUNT(*) AS cnt FROM users');
   if (Number(row?.cnt || 0) > 0) return false;
 
-  // Use daytime reference for seeded demo data so seeding works at any hour
+  // Use daytime reference for seeded demo data so seeding works at any hour (in5Hours <= 17:00)
   const now = new Date();
   const seedNow = new Date(now);
-  if (seedNow.getHours() >= 17) {
-    seedNow.setHours(13, 0, 0, 0);
+  if (seedNow.getHours() >= 14) {
+    seedNow.setHours(12, 0, 0, 0);
   }
   const ts = seedNow.toISOString();
   const passHash = hashPassword('password123');

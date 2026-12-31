@@ -3,7 +3,7 @@ import { io } from 'socket.io-client';
 import {
   LogOut, Bell, RefreshCw, Wifi, LayoutGrid, PlusCircle, List, CheckSquare, Truck, ShieldCheck, Settings
 } from 'lucide-react';
-import { apiFetch, getToken, setToken, cacheServerPublicKey } from './api';
+import { API_ORIGIN, apiFetch, getToken, setToken, cacheServerPublicKey } from './api';
 import LoginView from './components/LoginView';
 import DonorDashboard from './components/DonorDashboard';
 import NgoDashboard from './components/NgoDashboard';
@@ -116,7 +116,10 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    const socket = io({ path: '/socket.io' });
+    const socket = io(API_ORIGIN || undefined, {
+      path: '/socket.io',
+      auth: { token: getToken() }
+    });
     setSocketRef(socket);
     socket.on('connect', () => setLiveConnected(true));
     socket.on('disconnect', () => setLiveConnected(false));

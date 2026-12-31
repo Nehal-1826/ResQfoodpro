@@ -32,6 +32,8 @@ export async function createDatabase(options = {}) {
     console.log(`DATABASE_URL not set; using local SQLite fallback at ${dbPath}`);
   }
 
+  let txChain = Promise.resolve();
+
   const runner = {
     dialect: 'sqlite',
     async queryOne(sql, params = []) {
@@ -45,19 +47,24 @@ export async function createDatabase(options = {}) {
       return { changes: res.changes };
     },
     async withTx(fn) {
-      sqlite.exec('BEGIN IMMEDIATE;');
-      try {
-        const result = await fn(runner);
-        sqlite.exec('COMMIT;');
-        return result;
-      } catch (err) {
+      const run = async () => {
+        sqlite.exec('BEGIN IMMEDIATE;');
         try {
-          sqlite.exec('ROLLBACK;');
-        } catch {
-          // ignore
+          const result = await fn(runner);
+          sqlite.exec('COMMIT;');
+          return result;
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK;');
+          } catch {
+            // ignore
+          }
+          throw err;
         }
-        throw err;
-      }
+      };
+      const p = txChain.then(run, run);
+      txChain = p.catch(() => {});
+      return p;
     },
     async close() {
       sqlite.close();

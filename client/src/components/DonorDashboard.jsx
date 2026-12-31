@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  Clock, CheckCircle2, ShoppingBag, PlusCircle, Check, X, Truck, QrCode, WifiOff, ShieldCheck, Ban, MapPin
+  Clock, CheckCircle2, ShoppingBag, PlusCircle, Check, X, Truck, QrCode, WifiOff, ShieldCheck, Ban, MapPin, Pencil
 } from 'lucide-react';
 import { apiFetch, verifyCustodyTokenOffline } from '../api';
 
@@ -29,6 +29,7 @@ export default function DonorDashboard({
   });
   const [custodyInput, setCustodyInput] = useState('');
   const [verifyTargetTask, setVerifyTargetTask] = useState('');
+  const [editingListing, setEditingListing] = useState(null);
   const [feedback, setFeedback] = useState(null);
 
   // Profile Settings State (Slide 11)
@@ -212,6 +213,32 @@ export default function DonorDashboard({
   async function handleCloseBatch(batchId) {
     try {
       await apiFetch(`/batches/${batchId}/close`, { method: 'POST', body: JSON.stringify({ reason: 'Closed by donor' }) });
+      onRefresh();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err.message });
+    }
+  }
+
+  async function handleSaveEdit(e) {
+    e.preventDefault();
+    if (!editingListing) return;
+    setFeedback(null);
+    try {
+      await apiFetch(`/listings/${editingListing.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          foodName: editingListing.food_name,
+          category: editingListing.category,
+          qty: Number(editingListing.listed_qty),
+          isFree: Boolean(editingListing.is_free),
+          originalPrice: Number(editingListing.original_price) || 0,
+          discountedPrice: Number(editingListing.discounted_price) || 0,
+          description: editingListing.description,
+          allergens: editingListing.allergens
+        })
+      });
+      setEditingListing(null);
+      setFeedback({ type: 'success', text: 'Donation listing updated!' });
       onRefresh();
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
@@ -552,9 +579,14 @@ export default function DonorDashboard({
                           <QrCode size={13} /> Trace &amp; QR
                         </button>
                         {['ACTIVE', 'PARTIALLY_ALLOCATED'].includes(l.batch_status) && (
-                          <button className="btn btn-secondary btn-sm" style={{ color: 'var(--danger)' }} onClick={() => handleCloseBatch(l.batch_id)}>
-                            <Ban size={13} /> Close
-                          </button>
+                          <>
+                            <button className="btn btn-secondary btn-sm" onClick={() => setEditingListing({ ...l })}>
+                              <Pencil size={13} /> Edit
+                            </button>
+                            <button className="btn btn-secondary btn-sm" style={{ color: 'var(--danger)' }} onClick={() => handleCloseBatch(l.batch_id)}>
+                              <Ban size={13} /> Close
+                            </button>
+                          </>
                         )}
                       </div>
                     </td>
@@ -743,6 +775,49 @@ export default function DonorDashboard({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="btn btn-primary">Save Changes</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingListing && (
+        <div className="modal-backdrop" onClick={() => setEditingListing(null)}>
+          <form className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()} onSubmit={handleSaveEdit}>
+            <div className="card-header">
+              <h3 className="card-title"><Pencil size={16} /> Edit Donation Listing</h3>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditingListing(null)}><X size={14} /></button>
+            </div>
+            <div className="field">
+              <label>Food Name *</label>
+              <input className="input" value={editingListing.food_name} onChange={(e) => setEditingListing({ ...editingListing, food_name: e.target.value })} required />
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Category</label>
+                <select className="select" value={editingListing.category} onChange={(e) => setEditingListing({ ...editingListing, category: e.target.value })}>
+                  <option>Cooked Meals</option>
+                  <option>Bakery</option>
+                  <option>Produce</option>
+                  <option>Packaged</option>
+                  <option>Dairy</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Total Quantity ({editingListing.unit}) *</label>
+                <input className="input" type="number" min="1" value={editingListing.listed_qty} onChange={(e) => setEditingListing({ ...editingListing, listed_qty: e.target.value })} required />
+              </div>
+            </div>
+            <div className="field">
+              <label>Allergens</label>
+              <input className="input" value={editingListing.allergens || ''} onChange={(e) => setEditingListing({ ...editingListing, allergens: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>Description</label>
+              <textarea className="textarea" rows={2} value={editingListing.description || ''} onChange={(e) => setEditingListing({ ...editingListing, description: e.target.value })} />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setEditingListing(null)}>Cancel</button>
               <button type="submit" className="btn btn-primary">Save Changes</button>
             </div>
           </form>

@@ -1,8 +1,10 @@
 import { handleLocalFallback } from './localDemoBackend';
 
-const API_BASE = import.meta.env.VITE_API_BASE
-  ? `${import.meta.env.VITE_API_BASE.replace(/\/$/, '')}/api`
-  : '/api';
+export const API_ORIGIN = import.meta.env.VITE_API_BASE
+  ? import.meta.env.VITE_API_BASE.replace(/\/$/, '')
+  : '';
+
+const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : '/api';
 
 export function getToken() {
   return localStorage.getItem('resqfood_token');
@@ -25,8 +27,10 @@ export async function apiFetch(path, options = {}) {
     const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      // Static hosting (e.g. Netlify SPA fallback returning index.html for /api/*)
-      return await handleLocalFallback(path, options);
+      if (!API_ORIGIN && import.meta.env.VITE_ENABLE_DEMO_FALLBACK === 'true') {
+        return await handleLocalFallback(path, options);
+      }
+      throw new Error('Backend API returned non-JSON response. Ensure VITE_API_BASE is configured.');
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -37,7 +41,7 @@ export async function apiFetch(path, options = {}) {
     }
     return data;
   } catch (err) {
-    if (err.name === 'TypeError' && !import.meta.env.VITE_API_BASE) {
+    if (err.name === 'TypeError' && !API_ORIGIN && import.meta.env.VITE_ENABLE_DEMO_FALLBACK === 'true') {
       return await handleLocalFallback(path, options);
     }
     throw err;

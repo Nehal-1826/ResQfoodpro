@@ -235,57 +235,189 @@ export async function submitDonationRequest(db, {
   const key = requestKey || crypto.randomUUID();
   const ts = nowIso(now);
 
+  try {
+    return await withTx(db, async (tx) => {
+      const existing = await tx.queryOne('SELECT * FROM donation_requests WHERE request_key = ?', [key]);
+      if (existing) {
+        return { request: existing, deduplicated: true };
+      }
+
+      const batch = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
+      if (!batch) throw new DomainError('Food batch not found', 404);
+      const listing = await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [batch.listing_id]);
+      if (!listing) throw new DomainError('Food listing not found', 404);
+
+      if (new Date(batch.consume_by) <= now) {
+        throw new DomainError('Cannot request food after its consume-by deadline', 400, 'PAST_DEADLINE');
+      }
+      if (batch.status === 'CLOSED' || batch.status === 'COMPLETED') {
+        throw new DomainError('This batch is no longer active', 400, 'BATCH_CLOSED');
+      }
+      if (qty > batch.available_qty) {
+        throw new DomainError(`Requested ${qty}, but only ${batch.available_qty} available`, 409, 'EXCEEDS_AVAILABLE');
+      }
+
+      const ngo = await tx.queryOne('SELECT * FROM organisations WHERE id = ? AND org_type = ?', [ngoOrgId, 'ngo']);
+      if (!ngo) throw new DomainError('NGO organisation not found', 404);
+
+      const availRow = await tx.queryOne("SELECT COUNT(*) AS cnt FROM volunteers WHERE availability = 'available'");
+      const availVols = Number(availRow?.cnt || 0);
+      const match = scoreNgoMatch({ listing, batch, ngo, requestedQty: qty, availableVolunteersCount: availVols, now });
+
+      const reqId = crypto.randomUUID();
+      await tx.execute(`
+        INSERT INTO donation_requests (
+          id, batch_id, listing_id, ngo_org_id, requested_by, requested_qty,
+          request_key, notes, match_score, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+      `, [reqId, batchId, listing.id, ngoOrgId, actorUserId, qty, key, notes, match.score || 0, ts, ts]);
+
+      const donorOrg = await tx.queryOne('SELECT user_id FROM organisations WHERE id = ?', [listing.donor_org_id]);
+      if (donorOrg) {
+        await notify(tx, {
+          userId: donorOrg.user_id,
+          role: 'donor',
+          title: 'New NGO Donation Request',
+          message: `${ngo.name} requested ${qty} ${listing.unit} of ${listing.food_name}`,
+          type: 'request',
+          relatedId: reqId,
+          createdAt: ts
+        });
+      }
+
+      const request = await tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [reqId]);
+      return { request, deduplicated: false };
+    });
+  } catch (err) {
+    // Handle concurrent READ COMMITTED unique constraint collision on request_key
+    if (err?.code === '23505' || /UNIQUE constraint failed/i.test(err?.message || '')) {
+      const existing = await db.queryOne('SELECT * FROM donation_requests WHERE request_key = ?', [key]);
+      if (existing) {
+        return { request: existing, deduplicated: true };
+      }
+    }
+    throw err;
+  }
+}
+
+export async function updateListing(db, {
+  listingId,
+  donorOrgId,
+  actorUserId,
+  actorRole = 'donor',
+  foodName,
+  category,
+  qty,
+  isFree,
+  originalPrice,
+  discountedPrice,
+  description,
+  allergens,
+  storageNotes,
+  transportNotes,
+  consumeBy,
+  pickupEnd,
+  now = new Date()
+}) {
+  const ts = nowIso(now);
   return withTx(db, async (tx) => {
-    const existing = await tx.queryOne('SELECT * FROM donation_requests WHERE request_key = ?', [key]);
-    if (existing) {
-      return { request: existing, deduplicated: true };
-    }
-
-    const batch = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batchId]);
-    if (!batch) throw new DomainError('Food batch not found', 404);
-    const listing = await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [batch.listing_id]);
+    const listing = await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [listingId]);
     if (!listing) throw new DomainError('Food listing not found', 404);
-
-    if (new Date(batch.consume_by) <= now) {
-      throw new DomainError('Cannot request food after its consume-by deadline', 400, 'PAST_DEADLINE');
-    }
-    if (batch.status === 'CLOSED' || batch.status === 'COMPLETED') {
-      throw new DomainError('This batch is no longer active', 400, 'BATCH_CLOSED');
-    }
-    if (qty > batch.available_qty) {
-      throw new DomainError(`Requested ${qty}, but only ${batch.available_qty} available`, 409, 'EXCEEDS_AVAILABLE');
+    if (actorRole !== 'admin' && listing.donor_org_id !== donorOrgId) {
+      throw new DomainError('You can only edit your own food listings', 403);
     }
 
-    const ngo = await tx.queryOne('SELECT * FROM organisations WHERE id = ? AND org_type = ?', [ngoOrgId, 'ngo']);
-    if (!ngo) throw new DomainError('NGO organisation not found', 404);
+    const batch = await tx.queryOne('SELECT * FROM food_batches WHERE listing_id = ?', [listingId]);
+    if (!batch) throw new DomainError('Food batch not found', 404);
+    if (['CLOSED', 'COMPLETED'].includes(batch.status)) {
+      throw new DomainError(`Cannot edit a ${batch.status} batch`, 409);
+    }
 
-    const availRow = await tx.queryOne("SELECT COUNT(*) AS cnt FROM volunteers WHERE availability = 'available'");
-    const availVols = Number(availRow?.cnt || 0);
-    const match = scoreNgoMatch({ listing, batch, ngo, requestedQty: qty, availableVolunteersCount: availVols, now });
+    const nextConsumeBy = consumeBy ? new Date(consumeBy) : new Date(listing.consume_by);
+    if (Number.isNaN(nextConsumeBy.getTime()) || nextConsumeBy <= now) {
+      throw new DomainError('Consume-by deadline must be in the future');
+    }
 
-    const reqId = crypto.randomUUID();
+    const nextPickupEnd = pickupEnd ? new Date(pickupEnd) : new Date(listing.pickup_end);
+    if (nextPickupEnd.getHours() > 20 || (nextPickupEnd.getHours() === 20 && nextPickupEnd.getMinutes() > 0)) {
+      throw new DomainError('Pickup window cannot extend past 8:00 PM (no deliveries allowed after 8:00 PM)', 400, 'DELIVERY_AFTER_8PM');
+    }
+
+    const nextFree = isFree != null ? (isFree ? 1 : 0) : listing.is_free;
+    const nextOrig = originalPrice != null ? Number(originalPrice) : Number(listing.original_price);
+    const nextDisc = nextFree ? 0 : (discountedPrice != null ? Number(discountedPrice) : Number(listing.discounted_price));
+    if (!nextFree) {
+      if (nextOrig <= 0) throw new DomainError('Original price must be greater than 0');
+      if (nextDisc < 0 || nextDisc > nextOrig * 0.5) {
+        throw new DomainError('Discounted price must be 50% or less of the original price (at least 50% off)', 400, 'PRICE_EXCEEDS_50_PERCENT');
+      }
+    }
+
+    let delta = 0;
+    if (qty != null) {
+      const newListed = Number(qty);
+      if (!Number.isInteger(newListed) || newListed <= 0) {
+        throw new DomainError('Quantity must be a positive integer');
+      }
+      const committed = Number(batch.listed_qty) - Number(batch.available_qty);
+      if (newListed < committed) {
+        throw new DomainError(`Cannot reduce quantity below ${committed} already reserved/in-transit/received`, 409);
+      }
+      delta = newListed - Number(batch.listed_qty);
+      if (delta !== 0) {
+        await tx.execute(`
+          UPDATE food_batches
+          SET listed_qty = listed_qty + ?,
+              available_qty = available_qty + ?
+          WHERE id = ?
+        `, [delta, delta, batch.id]);
+      }
+    }
+
     await tx.execute(`
-      INSERT INTO donation_requests (
-        id, batch_id, listing_id, ngo_org_id, requested_by, requested_qty,
-        request_key, notes, match_score, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
-    `, [reqId, batchId, listing.id, ngoOrgId, actorUserId, qty, key, notes, match.score || 0, ts, ts]);
+      UPDATE food_listings
+      SET food_name = COALESCE(?, food_name),
+          category = COALESCE(?, category),
+          is_free = ?,
+          original_price = ?,
+          discounted_price = ?,
+          description = COALESCE(?, description),
+          allergens = COALESCE(?, allergens),
+          storage_notes = COALESCE(?, storage_notes),
+          transport_notes = COALESCE(?, transport_notes),
+          consume_by = ?,
+          pickup_end = ?
+      WHERE id = ?
+    `, [
+      foodName || null, category || null, nextFree, nextOrig, nextDisc,
+      description ?? null, allergens ?? null, storageNotes ?? null, transportNotes ?? null,
+      nextConsumeBy.toISOString(), nextPickupEnd.toISOString(), listingId
+    ]);
 
-    const donorOrg = await tx.queryOne('SELECT user_id FROM organisations WHERE id = ?', [listing.donor_org_id]);
-    if (donorOrg) {
-      await notify(tx, {
-        userId: donorOrg.user_id,
-        role: 'donor',
-        title: 'New NGO Donation Request',
-        message: `${ngo.name} requested ${qty} ${listing.unit} of ${listing.food_name}`,
-        type: 'request',
-        relatedId: reqId,
+    await tx.execute('UPDATE food_batches SET consume_by = ? WHERE id = ?', [nextConsumeBy.toISOString(), batch.id]);
+    const batchAfter = await tx.queryOne('SELECT * FROM food_batches WHERE id = ?', [batch.id]);
+    const newStatus = computeBatchStatus(batchAfter);
+    await tx.execute('UPDATE food_batches SET status = ? WHERE id = ?', [newStatus, batch.id]);
+    batchAfter.status = newStatus;
+
+    if (delta !== 0) {
+      await insertLedgerEntry(tx, {
+        batchId: batch.id,
+        donorOrgId: listing.donor_org_id,
+        eventType: 'LISTING_UPDATED',
+        qty: Math.abs(delta),
+        batchAfter,
+        actorUserId,
+        actorRole,
+        reason: `Donor updated listing quantity by ${delta > 0 ? '+' : ''}${delta}`,
         createdAt: ts
       });
     }
 
-    const request = await tx.queryOne('SELECT * FROM donation_requests WHERE id = ?', [reqId]);
-    return { request, deduplicated: false };
+    return {
+      listing: await tx.queryOne('SELECT * FROM food_listings WHERE id = ?', [listingId]),
+      batch: batchAfter
+    };
   });
 }
 
@@ -902,6 +1034,8 @@ export async function rebuildAndVerifyBatchBalances(db, batchId) {
   for (const e of entries) {
     if (e.event_type === 'LISTING_CREATED') {
       rebuilt.listed_qty += Number(e.qty);
+    } else if (e.event_type === 'LISTING_UPDATED') {
+      rebuilt.listed_qty += Number(e.available_after) - rebuilt.available_qty;
     }
     const stepSum =
       Number(e.available_after) +

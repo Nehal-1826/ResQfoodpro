@@ -9,6 +9,7 @@ import {
   DomainError,
   assertBefore8PmDeliveryCutoff,
   createListingAndBatch,
+  updateListing,
   submitDonationRequest,
   approveRequestAndReserve,
   rejectOrWithdrawRequest,
@@ -55,8 +56,10 @@ export function createApp({ db, io = null }) {
       if (!cleanEmail || !password || !fullName || !['donor', 'ngo', 'volunteer'].includes(role)) {
         return res.status(400).json({ error: 'email, password, fullName, and valid role (donor|ngo|volunteer) are required' });
       }
-      if (password.length < 6) {
-        return res.status(400).json({ error: 'Password must be at least 6 characters' });
+      if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password) || !/[!@#$%^&*]/.test(password)) {
+        return res.status(400).json({
+          error: 'Password must be 8+ characters with 1 uppercase, 1 lowercase, 1 number, and 1 special character (!@#$%^&*)'
+        });
       }
 
       const existing = await db.queryOne('SELECT id FROM users WHERE email = ?', [cleanEmail]);
@@ -263,6 +266,34 @@ export function createApp({ db, io = null }) {
 
       emitEvent('listing:created', result);
       res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/listings/:id', requireAuth, requireRole('donor', 'admin'), async (req, res, next) => {
+    try {
+      const org = await db.queryOne('SELECT * FROM organisations WHERE user_id = ?', [req.user.id]);
+      const result = await updateListing(db, {
+        listingId: req.params.id,
+        donorOrgId: org?.id,
+        actorUserId: req.user.id,
+        actorRole: req.user.role,
+        foodName: req.body.foodName,
+        category: req.body.category,
+        qty: req.body.qty,
+        isFree: req.body.isFree,
+        originalPrice: req.body.originalPrice,
+        discountedPrice: req.body.discountedPrice,
+        description: req.body.description,
+        allergens: req.body.allergens,
+        storageNotes: req.body.storageNotes,
+        transportNotes: req.body.transportNotes,
+        consumeBy: req.body.consumeBy,
+        pickupEnd: req.body.pickupEnd
+      });
+      emitEvent('batch:updated', result.batch);
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -602,6 +633,7 @@ export function createApp({ db, io = null }) {
 
   app.post('/api/deliveries/:id/location', requireAuth, requireRole('volunteer', 'admin'), async (req, res, next) => {
     try {
+      assertBefore8PmDeliveryCutoff();
       const { lat, lng } = req.body || {};
       if (lat == null || lng == null) throw new DomainError('lat and lng are required');
       const task = await db.queryOne('SELECT * FROM delivery_tasks WHERE id = ?', [req.params.id]);
@@ -617,7 +649,15 @@ export function createApp({ db, io = null }) {
       await db.execute('UPDATE volunteers SET lat = ?, lng = ? WHERE id = ?', [Number(lat), Number(lng), volId]);
 
       const payload = { deliveryTaskId: task.id, volunteerId: volId, lat: Number(lat), lng: Number(lng), recordedAt: ts };
-      emitEvent('delivery:location', payload);
+      const activeIo = io || app.get('io');
+      if (activeIo) {
+        activeIo
+          .to(`org:${task.donor_org_id}`)
+          .to(`org:${task.ngo_org_id}`)
+          .to(`vol:${task.volunteer_id}`)
+          .to('role:admin')
+          .emit('delivery:location', payload);
+      }
       res.json(payload);
     } catch (err) {
       next(err);

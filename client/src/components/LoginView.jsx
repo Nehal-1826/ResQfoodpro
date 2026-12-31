@@ -58,6 +58,10 @@ export default function LoginView({ onAuthSuccess }) {
   async function handleRegister(e) {
     e.preventDefault();
     setError('');
+    if (!pwChecks.len || !pwChecks.upper || !pwChecks.lower || !pwChecks.num || !pwChecks.spec) {
+      setError('Password must be 8+ characters with 1 uppercase, 1 lowercase, 1 number, and 1 special character (!@#$%^&*).');
+      return;
+    }
     setLoading(true);
     try {
       const data = await apiFetch('/auth/register', {

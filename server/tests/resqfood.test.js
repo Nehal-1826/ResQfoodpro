@@ -9,6 +9,7 @@ import { verifyCustodyCode } from '../src/services/cryptoService.js';
 import { computeBackupPreservingLease } from '../src/services/matchingService.js';
 import {
   createListingAndBatch,
+  updateListing,
   submitDonationRequest,
   approveRequestAndReserve,
   cancelOrExpireReservation,
@@ -35,20 +36,23 @@ async function setupTestDb() {
 
 test('TC-01: Idempotent request key prevents duplicate submission', async () => {
   const db = await setupTestDb();
+  const now = daytimeNow();
   const batch = await db.queryOne('SELECT id FROM food_batches LIMIT 1');
   const r1 = await submitDonationRequest(db, {
     batchId: batch.id,
     ngoOrgId: 'org-ngo-3',
     actorUserId: 'u-ngo-3',
     requestedQty: 10,
-    requestKey: 'idem-key-123'
+    requestKey: 'idem-key-123',
+    now
   });
   const r2 = await submitDonationRequest(db, {
     batchId: batch.id,
     ngoOrgId: 'org-ngo-3',
     actorUserId: 'u-ngo-3',
     requestedQty: 10,
-    requestKey: 'idem-key-123'
+    requestKey: 'idem-key-123',
+    now
   });
   assert.equal(r1.deduplicated, false);
   assert.equal(r2.deduplicated, true);
@@ -388,4 +392,43 @@ test('TC-20: Enforces 50%-or-less pricing, 8 PM delivery cutoff, and donor listi
     }),
     /8:00 PM/
   );
+});
+
+test('TC-21 & TC-22: Edit donation preserves ledger and concurrent idempotency never throws 500', async () => {
+  const db = await setupTestDb();
+  const now = daytimeNow();
+  const validConsume = new Date(now.getTime() + 4 * 3600 * 1000).toISOString();
+
+  const { listingId, batchId } = await createListingAndBatch(db, {
+    donorOrgId: 'org-donor-1',
+    actorUserId: 'u-donor-1',
+    foodName: 'Editable Batch',
+    category: 'Cooked Meals',
+    qty: 20,
+    consumeBy: validConsume,
+    pickupEnd: validConsume,
+    lat: 11.66,
+    lng: 78.13,
+    address: 'Salem',
+    now
+  });
+
+  const edited = await updateListing(db, {
+    listingId,
+    donorOrgId: 'org-donor-1',
+    actorUserId: 'u-donor-1',
+    foodName: 'Edited Batch Name',
+    qty: 30,
+    now
+  });
+  assert.equal(edited.listing.food_name, 'Edited Batch Name');
+  assert.equal(edited.batch.listed_qty, 30);
+  assert.equal(edited.batch.available_qty, 30);
+  assert.equal((await rebuildAndVerifyBatchBalances(db, batchId)).consistent, true);
+
+  const [r1, r2] = await Promise.all([
+    submitDonationRequest(db, { batchId, ngoOrgId: 'org-ngo-1', actorUserId: 'u-ngo-1', requestedQty: 5, requestKey: 'conc-idem-key', now }),
+    submitDonationRequest(db, { batchId, ngoOrgId: 'org-ngo-1', actorUserId: 'u-ngo-1', requestedQty: 5, requestKey: 'conc-idem-key', now })
+  ]);
+  assert.equal(r1.request.id, r2.request.id);
 });
